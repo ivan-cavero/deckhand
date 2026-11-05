@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target/
+
+# Node / Tauri frontend
+node_modules/
+dist/
+apps/**/gen/schemas
+
+# Local logs and scratch output
+*.log
+probe-read.txt
+
+# Research corpus: large binaries and vendor dumps stay out of git.
+# The small, hand-curated notes and captures worth versioning live in
+# research/notes/ and research/capture/*.jsonl respectively.
+research/vendor/
+research/firmware/
+research/strings/
