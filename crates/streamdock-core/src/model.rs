@@ -1,3 +1,8 @@
+//! Physical layout of a Stream Dock model: which logical control maps to which
+//! panel position, display id, and image size.
+
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 pub const VENDOR_ID: u16 = 0x6603;
@@ -13,9 +18,33 @@ pub const MAIN_ROWS: usize = 3;
 pub const MAIN_COLUMNS: usize = 5;
 pub const MAIN_KEY_COUNT: usize = MAIN_ROWS * MAIN_COLUMNS;
 pub const SIDE_CELL_COUNT: usize = 3;
+/// Every addressable control: the 15 main keys plus the 3 status cells.
 pub const TOTAL_CONTROLS: usize = MAIN_KEY_COUNT + SIDE_CELL_COUNT;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Square pixel size of one panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PanelSize {
+    #[must_use]
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+}
+
+impl fmt::Display for PanelSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}x{}", self.width, self.height)
+    }
+}
+
+/// Position of a control in the on-screen mirror: main keys use columns 0..5,
+/// and the status cells use column 5 with one row each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Position {
     pub row: usize,
@@ -23,13 +52,28 @@ pub struct Position {
 }
 
 impl Position {
+    #[must_use]
     pub const fn new(row: usize, column: usize) -> Self {
         Self { row, column }
     }
 }
 
+/// One addressable control on a panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cell {
+    /// Zero-based index over the whole panel, row-major for the main grid.
+    pub logical: usize,
+    pub position: Position,
+    /// Id used by `BAT`, `CLE`, and the input reports.
+    pub output_id: u8,
+    pub size: PanelSize,
+    /// True for the right-hand status strip.
+    pub side: bool,
+}
+
 /// A physical Stream Dock model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Model {
     /// Mirabox / HotSpot Stream Dock 293SV3.
@@ -41,7 +85,32 @@ pub enum Model {
 
 pub const MODEL_293SV3: Model = Model::StreamDock293Sv3;
 
+impl fmt::Display for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Main keys are wired in columns from right to left: id 13 is the top-left
+/// key and id 3 is the bottom-right key. The status strip uses ids 16, 17 and
+/// 18 from top to bottom. Verified against the hardware in `probe-read.txt`.
+const OUTPUT_MAP: [u8; TOTAL_CONTROLS] = [
+    13, 10, 7, 4, 1, // row 0
+    14, 11, 8, 5, 2, // row 1
+    15, 12, 9, 6, 3, // row 2
+    16, 17, 18, // side cells, top to bottom
+];
+
+/// Inverse of [`OUTPUT_MAP`], indexed by `key_id - 1`.
+const INPUT_MAP: [u8; TOTAL_CONTROLS] =
+    [4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11, 0, 5, 10, 15, 16, 17];
+
+const MAIN_KEY_SIZE: PanelSize = PanelSize::new(95, 95);
+const SIDE_CELL_SIZE: PanelSize = PanelSize::new(80, 80);
+
 impl Model {
+    /// Match a USB vendor/product pair against the supported models.
+    #[must_use]
     pub fn from_ids(vendor_id: u16, product_id: u16) -> Option<Self> {
         match (vendor_id, product_id) {
             (VENDOR_ID, PRODUCT_ID_293SV3 | PRODUCT_ID_293SV3_1005) => Some(Self::StreamDock293Sv3),
@@ -49,59 +118,61 @@ impl Model {
         }
     }
 
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::StreamDock293Sv3 => "Stream Dock 293SV3",
         }
     }
 
+    #[must_use]
     pub fn rows(self) -> usize {
         MAIN_ROWS
     }
 
+    #[must_use]
     pub fn columns(self) -> usize {
         MAIN_COLUMNS
     }
 
+    #[must_use]
     pub fn main_key_count(self) -> usize {
         MAIN_KEY_COUNT
     }
 
+    #[must_use]
     pub fn side_cell_count(self) -> usize {
         SIDE_CELL_COUNT
     }
 
+    #[must_use]
     pub fn key_count(self) -> usize {
         TOTAL_CONTROLS
     }
 
+    /// True when `logical` addresses one of the three status cells.
+    #[must_use]
     pub fn is_side(self, logical: usize) -> bool {
         (MAIN_KEY_COUNT..TOTAL_CONTROLS).contains(&logical)
     }
 
-    /// Zero-based index 0..=2 when `logical` points at the right-hand status bar.
+    /// Zero-based index 0..=2 when `logical` points at the status strip.
+    #[must_use]
     pub fn side_index(self, logical: usize) -> Option<usize> {
         logical
             .checked_sub(MAIN_KEY_COUNT)
             .filter(|index| *index < SIDE_CELL_COUNT)
     }
 
+    /// Logical index of the `index`-th status cell.
+    #[must_use]
     pub fn side_logical(self, index: usize) -> Option<usize> {
         (index < SIDE_CELL_COUNT).then_some(MAIN_KEY_COUNT + index)
     }
 
-    /// Logical index is row-major over the main 5-column grid. The three side
-    /// cells use logical indices 15, 16 and 17 and report column 5.
-    pub fn position(self, logical: usize) -> Option<Position> {
-        if logical < MAIN_KEY_COUNT {
-            return Some(Position::new(logical / MAIN_COLUMNS, logical % MAIN_COLUMNS));
-        }
-        self.side_index(logical)
-            .map(|index| Position::new(index, MAIN_COLUMNS))
-    }
-
     /// Logical index for a main-grid cell. Side cells are addressed through
     /// [`Model::side_logical`].
+    #[must_use]
     pub fn logical(self, row: usize, column: usize) -> Option<usize> {
         if row >= MAIN_ROWS || column >= MAIN_COLUMNS {
             return None;
@@ -109,46 +180,63 @@ impl Model {
         Some(row * MAIN_COLUMNS + column)
     }
 
+    /// Everything the panel needs to know about one control.
+    ///
+    /// Returns `None` for an index outside `0..key_count()`.
+    #[must_use]
+    pub fn cell(self, logical: usize) -> Option<Cell> {
+        let output_id = *OUTPUT_MAP.get(logical)?;
+        let position = if logical < MAIN_KEY_COUNT {
+            Position::new(logical / MAIN_COLUMNS, logical % MAIN_COLUMNS)
+        } else {
+            Position::new(self.side_index(logical)?, MAIN_COLUMNS)
+        };
+        Some(Cell {
+            logical,
+            position,
+            output_id,
+            size: self.image_size(logical),
+            side: self.is_side(logical),
+        })
+    }
+
+    /// Every control in logical order.
+    pub fn cells(self) -> impl Iterator<Item = Cell> + use<> {
+        (0..self.key_count()).filter_map(move |logical| self.cell(logical))
+    }
+
+    /// Logical position of a control, if `logical` is in range.
+    #[must_use]
+    pub fn position(self, logical: usize) -> Option<Position> {
+        self.cell(logical).map(|cell| cell.position)
+    }
+
     /// Image size accepted by the device for a logical control.
     ///
     /// The three cells in the right-hand strip are 80x80; the 15 main keys are
     /// 95x95. The firmware expects the JPEG in the panel's native orientation,
-    /// which [`crate::image_util::prepare_for_panel`] handles.
-    pub fn image_size(self, logical: usize) -> (u32, u32) {
+    /// which [`crate::image_util::prepare_for_panel`] handles. Out-of-range
+    /// indices are treated as main keys; callers that care validate first.
+    #[must_use]
+    pub fn image_size(self, logical: usize) -> PanelSize {
         if self.is_side(logical) {
-            (80, 80)
+            SIDE_CELL_SIZE
         } else {
-            (95, 95)
+            MAIN_KEY_SIZE
         }
     }
 
-    /// Convert a logical position to the display id used by `BAT`/`CLE`.
-    ///
-    /// Main keys are wired in columns from right to left:
-    /// input/output id 13 is the top-left key and id 3 is the bottom-right
-    /// key. The status bar uses ids 16, 17 and 18 from top to bottom.
+    /// Display id used by `BAT`/`CLE` for a logical control.
+    #[must_use]
     pub fn output_id(self, logical: usize) -> Option<u8> {
-        const OUTPUT_MAP: [u8; TOTAL_CONTROLS] = [
-            13, 10, 7, 4, 1, // row 0
-            14, 11, 8, 5, 2, // row 1
-            15, 12, 9, 6, 3, // row 2
-            16, 17, 18, // side cells, top to bottom
-        ];
         OUTPUT_MAP.get(logical).copied()
     }
 
-    /// Convert the id reported by the device into a logical position.
+    /// Logical control for an id reported by the device.
+    #[must_use]
     pub fn logical_from_input(self, input_id: u8) -> Option<usize> {
-        if input_id == 0 {
-            return None;
-        }
-        const INPUT_MAP: [u8; TOTAL_CONTROLS] = [
-            4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11, 0, 5, 10, 15, 16, 17,
-        ];
-        INPUT_MAP
-            .get((input_id - 1) as usize)
-            .copied()
-            .map(usize::from)
+        let index = input_id.checked_sub(1)?;
+        INPUT_MAP.get(usize::from(index)).copied().map(usize::from)
     }
 }
 
@@ -171,7 +259,7 @@ mod tests {
     fn input_and_output_ids_roundtrip() {
         let model = MODEL_293SV3;
         for logical in 0..TOTAL_CONTROLS {
-            let output = model.output_id(logical).unwrap();
+            let output = model.output_id(logical).expect("in range");
             assert_eq!(
                 model.logical_from_input(output),
                 Some(logical),
@@ -188,5 +276,64 @@ mod tests {
         assert_eq!(model.output_id(10), Some(15));
         assert_eq!(model.output_id(14), Some(3));
         assert_eq!(model.output_id(15), Some(16));
+    }
+
+    #[test]
+    fn cells_cover_the_whole_panel_exactly_once() {
+        let model = MODEL_293SV3;
+        let cells: Vec<Cell> = model.cells().collect();
+        assert_eq!(cells.len(), TOTAL_CONTROLS);
+        for (index, cell) in cells.iter().enumerate() {
+            assert_eq!(cell.logical, index);
+            assert_eq!(Some(cell.output_id), model.output_id(index));
+        }
+        let mut ids: Vec<u8> = cells.iter().map(|cell| cell.output_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), TOTAL_CONTROLS, "output ids must be unique");
+    }
+
+    #[test]
+    fn side_cells_are_smaller_and_use_column_five() {
+        let model = MODEL_293SV3;
+        for logical in 0..TOTAL_CONTROLS {
+            let cell = model.cell(logical).expect("in range");
+            assert_eq!(cell.side, logical >= MAIN_KEY_COUNT);
+            let expected = if cell.side {
+                SIDE_CELL_SIZE
+            } else {
+                MAIN_KEY_SIZE
+            };
+            assert_eq!(cell.size, expected, "logical {logical}");
+        }
+        assert_eq!(model.image_size(15).to_string(), "80x80");
+        assert_eq!(model.image_size(0).to_string(), "95x95");
+    }
+
+    #[test]
+    fn unknown_ids_are_rejected() {
+        let model = MODEL_293SV3;
+        assert_eq!(model.logical_from_input(0), None);
+        assert_eq!(model.logical_from_input(19), None);
+        assert_eq!(model.logical_from_input(u8::MAX), None);
+        assert_eq!(model.cell(TOTAL_CONTROLS), None);
+        assert_eq!(model.output_id(TOTAL_CONTROLS), None);
+        assert_eq!(model.logical(MAIN_ROWS, 0), None);
+        assert_eq!(model.logical(0, MAIN_COLUMNS), None);
+        assert_eq!(model.logical(2, 4), Some(14));
+    }
+
+    #[test]
+    fn model_ids_map_to_the_293sv3() {
+        assert_eq!(
+            Model::from_ids(VENDOR_ID, PRODUCT_ID_293SV3),
+            Some(MODEL_293SV3)
+        );
+        assert_eq!(
+            Model::from_ids(VENDOR_ID, PRODUCT_ID_293SV3_1005),
+            Some(MODEL_293SV3)
+        );
+        assert_eq!(Model::from_ids(VENDOR_ID, 0xFFFF), None);
+        assert_eq!(Model::from_ids(0x1234, PRODUCT_ID_293SV3), None);
     }
 }

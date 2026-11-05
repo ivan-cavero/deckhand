@@ -1,0 +1,10 @@
+# Tests may unwrap and expect: a panic there is the assertion.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+# Brand name, not a code identifier.
+doc-valid-idents = ["StreamDock", "Mirabox", "HotSpot", "hidapi"]
+
+# Pixel math and protocol offsets are small, bounded values.
+too-many-arguments-threshold = 8

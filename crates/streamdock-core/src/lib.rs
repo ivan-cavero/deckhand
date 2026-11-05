@@ -1,4 +1,4 @@
-//! Low-level, dependency-light driver for Mirabox / HotSpot "Stream Dock"
+//! Low-level, dependency-light driver for Mirabox / HotSpot Stream Dock
 //! devices, with first-class support for the 293SV3 (USB `6603:1014`).
 //!
 //! The protocol is a HID report protocol:
@@ -19,32 +19,55 @@ pub mod model;
 pub mod protocol;
 
 pub use device::{DeviceInfo, InputEvent, StreamDockDevice};
-pub use model::{Model, Position, MODEL_293SV3};
-pub use protocol::{PACKET_SIZE, REPORT_ID, printable_text};
+pub use model::{Cell, Model, PanelSize, Position, MODEL_293SV3};
+pub use protocol::{
+    KeyInput, LogoKind, Report, HEARTBEAT_INTERVAL, MAX_JPEG_BYTES, PACKET_SIZE, REPORT_ID,
+    REPORT_SIZE,
+};
 
 /// Errors returned by the driver.
+///
+/// Every variant carries the value that made it fail, so the caller can show a
+/// precise message and act on it.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
+    /// The HID backend failed. The device handle is no longer trustworthy.
     #[error("HID error: {0}")]
     Hid(#[from] hidapi::HidError),
 
-    #[error("no supported Stream Dock device found")]
-    NotFound,
+    /// No supported Stream Dock is attached.
+    #[error("no supported Stream Dock device found (VID {expected_vendor_id:04x})")]
+    NotFound { expected_vendor_id: u16 },
 
-    #[error("device does not expose a writable vendor HID interface")]
-    MissingVendorInterface,
+    /// The device is attached but exposes no vendor-defined control interface.
+    #[error("device {path} has no writable vendor HID interface")]
+    MissingVendorInterface { path: String },
 
+    /// The caller asked for a control this model does not have.
+    #[error("logical control {logical} does not exist on {model}; valid range is 0..{count}", count = model.key_count())]
+    UnknownControl { logical: usize, model: Model },
+
+    /// A JPEG exceeded what the firmware accepts.
+    #[error("JPEG is {len} bytes, which exceeds the {limit}-byte device limit")]
+    ImageTooLarge { len: usize, limit: usize },
+
+    /// The image could not be decoded or encoded.
     #[error("image error: {0}")]
     Image(#[from] image::ImageError),
 
-    #[error("JPEG is {0} bytes, which exceeds the 10240-byte device limit")]
-    ImageTooLarge(usize),
-
+    /// Reading or writing to the device failed at the OS level.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// A HID write accepted fewer bytes than were offered.
+    #[error("short HID write: wrote {written} of {expected} bytes")]
+    ShortWrite { written: usize, expected: usize },
+
+    /// A device path could not be turned into a C string.
     #[error("HID path contains a NUL byte: {0}")]
     InvalidPath(#[from] std::ffi::NulError),
 }
 
+/// Convenience alias for results from this crate.
 pub type Result<T> = std::result::Result<T, Error>;

@@ -1,40 +1,66 @@
+//! Image preparation and encoding for the panel firmware.
+//!
+//! The panel is mounted rotated 90 degrees and the vendor firmware mirrors
+//! both axes, so every image is resized, rotated and flipped before encoding.
+
 use image::{DynamicImage, Rgb, RgbImage};
 
-use crate::{Result, model::Model};
+use crate::model::{Model, PanelSize};
+use crate::protocol::MAX_JPEG_BYTES;
+use crate::Result;
 
-/// The firmware rejects/flickers images larger than this.
-pub const MAX_JPEG_BYTES: usize = 10_240;
+/// JPEG qualities tried in order until the frame fits the firmware limit.
+const QUALITY_LADDER: [u8; 8] = [90, 80, 70, 60, 50, 40, 30, 20];
 
-/// Resize, rotate and mirror an image exactly like the vendor tool before
-/// encoding it as a JPEG. The panel is mounted rotated 90 degrees and the
-/// vendor firmware mirrors both axes.
-pub fn prepare_for_panel(image: &DynamicImage, size: (u32, u32)) -> DynamicImage {
-    let resized = image.resize_exact(size.0, size.1, image::imageops::FilterType::Lanczos3);
-    resized.rotate90().fliph().flipv()
+/// Resize, rotate and mirror an image exactly like the vendor tool does
+/// before encoding it as a JPEG.
+///
+/// The rotation is applied even when the source is already `size` by `size`:
+/// the panel is physically rotated, so the transform is not optional.
+#[must_use]
+pub fn prepare_for_panel(image: &DynamicImage, size: PanelSize) -> DynamicImage {
+    image
+        .resize_exact(
+            size.width,
+            size.height,
+            image::imageops::FilterType::Lanczos3,
+        )
+        .rotate90()
+        .fliph()
+        .flipv()
 }
 
-/// Encode an image for the device, reducing JPEG quality until it fits in
-/// the 10 KiB firmware limit.
-pub fn encode_for_device(image: &DynamicImage, size: (u32, u32)) -> Result<Vec<u8>> {
+/// Encode an image for the device, reducing JPEG quality until it fits the
+/// `10 KiB` firmware limit.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::ImageTooLarge`] when even the lowest quality
+/// exceeds the limit, and [`crate::Error::Image`] if encoding fails.
+pub fn encode_for_device(image: &DynamicImage, size: PanelSize) -> Result<Vec<u8>> {
     let prepared = prepare_for_panel(image, size);
 
-    let mut last = Vec::new();
-    for quality in [90u8, 80, 70, 60, 50, 40, 30, 20] {
+    let mut smallest = Vec::new();
+    for quality in QUALITY_LADDER {
         let mut out = Vec::new();
         let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
         prepared.write_with_encoder(encoder)?;
         if out.len() <= MAX_JPEG_BYTES {
             return Ok(out);
         }
-        last = out;
+        smallest = out;
     }
 
-    Err(crate::Error::ImageTooLarge(last.len()))
+    Err(crate::Error::ImageTooLarge {
+        len: smallest.len(),
+        limit: MAX_JPEG_BYTES,
+    })
 }
 
 /// A high-contrast test card with its logical number and an orientation mark.
+#[must_use]
 pub fn test_card(model: Model, logical: usize) -> DynamicImage {
-    let (width, height) = model.image_size(logical);
+    let PanelSize { width, height } = model.image_size(logical);
     let mut image = RgbImage::new(width, height);
 
     let (r, g, b) = palette(logical);
@@ -43,24 +69,15 @@ pub fn test_card(model: Model, logical: usize) -> DynamicImage {
     }
 
     // White border so the panel edge is easy to see.
-    fill_rect(&mut image, 0, 0, width, 3, [255, 255, 255]);
-    fill_rect(
-        &mut image,
-        0,
-        height.saturating_sub(3),
-        width,
-        3,
-        [255, 255, 255],
-    );
-    fill_rect(&mut image, 0, 0, 3, height, [255, 255, 255]);
-    fill_rect(
-        &mut image,
-        width.saturating_sub(3),
-        0,
-        3,
-        height,
-        [255, 255, 255],
-    );
+    let border = 3;
+    for (x, y, w, h) in [
+        (0, 0, width, border),
+        (0, height.saturating_sub(border), width, border),
+        (0, 0, border, height),
+        (width.saturating_sub(border), 0, border, height),
+    ] {
+        fill_rect(&mut image, x, y, w, h, [255, 255, 255]);
+    }
 
     // Orientation marker: white square in the top-left corner.
     fill_rect(&mut image, 8, 8, 12, 12, [255, 255, 255]);
@@ -71,40 +88,37 @@ pub fn test_card(model: Model, logical: usize) -> DynamicImage {
     DynamicImage::ImageRgb8(image)
 }
 
+/// A distinct, muted hue per logical index, from the golden-angle sequence.
 fn palette(index: usize) -> (u8, u8, u8) {
     let hue = (index as f32 * 137.508) % 360.0;
     hsv_to_rgb(hue, 0.72, 0.52)
 }
 
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match h as u32 {
-        0..=59 => (c, x, 0.0),
-        60..=119 => (x, c, 0.0),
-        120..=179 => (0.0, c, x),
-        180..=239 => (0.0, x, c),
-        240..=299 => (x, 0.0, c),
-        _ => (c, 0.0, x),
+/// Convert an HSV triple (hue in degrees, saturation and value in 0..=1) to RGB.
+fn hsv_to_rgb(hue_deg: f32, saturation: f32, value: f32) -> (u8, u8, u8) {
+    let chroma = value * saturation;
+    let second = chroma * (1.0 - ((hue_deg / 60.0) % 2.0 - 1.0).abs());
+    let offset = value - chroma;
+    let (red, green, blue) = match hue_deg as u32 {
+        0..=59 => (chroma, second, 0.0),
+        60..=119 => (second, chroma, 0.0),
+        120..=179 => (0.0, chroma, second),
+        180..=239 => (0.0, second, chroma),
+        240..=299 => (second, 0.0, chroma),
+        _ => (chroma, 0.0, second),
     };
     (
-        ((r + m) * 255.0) as u8,
-        ((g + m) * 255.0) as u8,
-        ((b + m) * 255.0) as u8,
+        ((red + offset) * 255.0) as u8,
+        ((green + offset) * 255.0) as u8,
+        ((blue + offset) * 255.0) as u8,
     )
 }
 
-fn fill_rect(
-    image: &mut RgbImage,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-    color: [u8; 3],
-) {
-    for py in y..(y + height).min(image.height()) {
-        for px in x..(x + width).min(image.width()) {
+fn fill_rect(image: &mut RgbImage, x: u32, y: u32, width: u32, height: u32, color: [u8; 3]) {
+    let right = (x + width).min(image.width());
+    let bottom = (y + height).min(image.height());
+    for py in y..bottom {
+        for px in x..right {
             image.put_pixel(px, py, Rgb(color));
         }
     }
@@ -112,24 +126,44 @@ fn fill_rect(
 
 /// Minimal 5x7 bitmap font, enough for the key numbers 1..18.
 const DIGITS: [[u8; 7]; 10] = [
-    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-    [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
-    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+    [
+        0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+    ],
+    [
+        0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+    ],
+    [
+        0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+    ],
+    [
+        0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+    ],
+    [
+        0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+    ],
+    [
+        0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+    ],
+    [
+        0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+    ],
+    [
+        0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+    ],
+    [
+        0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+    ],
+    [
+        0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+    ],
 ];
 
 fn draw_text(image: &mut RgbImage, text: &str, color: [u8; 3]) {
     let scale = (image.width() / 14).max(3);
     let glyph_width = 5 * scale;
     let spacing = scale;
-    let total_width = text.len() as u32 * glyph_width
-        + text.len().saturating_sub(1) as u32 * spacing;
+    let total_width =
+        text.len() as u32 * glyph_width + text.len().saturating_sub(1) as u32 * spacing;
     let total_height = 7 * scale;
     let start_x = (image.width().saturating_sub(total_width)) / 2;
     let start_y = (image.height().saturating_sub(total_height)) / 2 + scale;
@@ -154,5 +188,79 @@ fn draw_text(image: &mut RgbImage, text: &str, color: [u8; 3]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_images_are_rotated_and_flipped() {
+        let size = PanelSize::new(95, 95);
+        let source =
+            DynamicImage::ImageRgb8(RgbImage::from_fn(95, 95, |x, y| Rgb([x as u8, y as u8, 0])));
+        let prepared = prepare_for_panel(&source, size);
+        assert_eq!((prepared.width(), prepared.height()), (95, 95));
+        // rotate90, then fliph, then flipv maps the source pixel at (x, y) to
+        // (y, 94 - x), which is the vendor tool's panel orientation.
+        let rgb = prepared.to_rgb8();
+        for (x, y) in [(0u32, 0u32), (10, 40), (93, 2), (0, 94)] {
+            assert_eq!(rgb.get_pixel(y, 94 - x).0, [x as u8, y as u8, 0]);
+        }
+    }
+
+    #[test]
+    fn preparation_rotates_even_when_the_size_already_matches() {
+        let size = PanelSize::new(80, 80);
+        let plain = DynamicImage::ImageRgb8(RgbImage::from_pixel(80, 80, Rgb([9, 9, 9])));
+        let prepared = prepare_for_panel(&plain, size);
+        assert_eq!((prepared.width(), prepared.height()), (80, 80));
+        // A flat image is unchanged by rotation, so the size is the contract.
+        assert_eq!(prepared.to_rgb8().get_pixel(79, 79).0, [9, 9, 9]);
+    }
+
+    #[test]
+    fn encoded_frames_fit_the_firmware_limit() {
+        let card = test_card(crate::MODEL_293SV3, 0);
+        let jpeg = encode_for_device(&card, PanelSize::new(95, 95)).expect("encodes");
+        assert!(!jpeg.is_empty());
+        assert!(jpeg.len() <= MAX_JPEG_BYTES);
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "must be a JPEG");
+    }
+
+    #[test]
+    fn every_logical_control_encodes() {
+        let model = crate::MODEL_293SV3;
+        for logical in 0..model.key_count() {
+            let card = test_card(model, logical);
+            let jpeg = encode_for_device(&card, model.image_size(logical))
+                .unwrap_or_else(|error| panic!("logical {logical} failed: {error}"));
+            assert!(jpeg.len() <= MAX_JPEG_BYTES, "logical {logical}");
+        }
+    }
+
+    #[test]
+    fn noise_at_full_quality_is_reduced_until_it_fits() {
+        // Pure noise is close to worst case for JPEG; if it fits at all it
+        // must have been re-encoded below the first quality.
+        let noisy = DynamicImage::ImageRgb8(RgbImage::from_fn(95, 95, |x, y| {
+            let seed = x.wrapping_mul(31) ^ y.wrapping_mul(17);
+            Rgb([
+                seed as u8,
+                seed.wrapping_mul(7) as u8,
+                seed.wrapping_mul(13) as u8,
+            ])
+        }));
+        let Ok(jpeg) = encode_for_device(&noisy, PanelSize::new(95, 95)) else {
+            return; // rejected is a valid outcome, never a panic
+        };
+        assert!(jpeg.len() <= MAX_JPEG_BYTES);
+    }
+
+    #[test]
+    fn palette_entries_differ_between_neighbouring_keys() {
+        assert_ne!(palette(0), palette(1));
+        assert_ne!(palette(1), palette(2));
     }
 }

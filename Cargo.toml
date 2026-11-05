@@ -8,7 +8,35 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 license = "MIT"
+
+# Lints live here, once, instead of scattered crate attributes. CI turns the
+# deny-level set into failures with `cargo clippy -- -D warnings`.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+# Correctness-adjacent groups.
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# A panic in a library is a bug for the caller to trip over, not a control
+# flow: keep it out of the driver unless it is documented.
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "warn"
+dbg_macro = "deny"
+
+# The driver legitimately needs these: pixel math casts to/from f32, and the
+# numeric conversions in the protocol are bounds-checked at the boundary.
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
 [profile.release]
 lto = "thin"
