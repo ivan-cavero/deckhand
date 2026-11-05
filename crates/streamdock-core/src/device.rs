@@ -282,16 +282,10 @@ impl StreamDockDevice {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ImageTooLarge`] when the frame exceeds
-    /// [`protocol::MAX_JPEG_BYTES`], [`Error::UnknownControl`] for an
-    /// out-of-range index, and propagates write failures.
+    /// Returns [`Error::UnknownControl`] for an out-of-range index, and
+    /// propagates write failures. The `10 KiB` limit is enforced in
+    /// [`protocol::image_header`], the one place that builds the wire header.
     pub fn set_key_jpeg(&self, logical: usize, jpeg: &[u8]) -> Result<()> {
-        if jpeg.len() > protocol::MAX_JPEG_BYTES {
-            return Err(Error::ImageTooLarge {
-                len: jpeg.len(),
-                limit: protocol::MAX_JPEG_BYTES,
-            });
-        }
         let cell = self.cell(logical)?;
 
         self.write_report(&protocol::image_header(jpeg.len(), cell.output_id)?)?;
@@ -310,7 +304,7 @@ impl StreamDockDevice {
     pub fn set_key_image(&self, logical: usize, image: &image::DynamicImage) -> Result<()> {
         let cell = self.cell(logical)?;
         let jpeg = crate::image_util::encode_for_device(image, cell.size)?;
-        self.set_key_jpeg(logical, &jpeg)
+        self.set_key_jpeg(cell.logical, &jpeg)
     }
 
     /// Every control this panel exposes.
@@ -368,14 +362,14 @@ impl StreamDockDevice {
             .input_report(0x00, INPUT_REPORT_SIZE)
             .ok()
             .as_deref()
-            .and_then(protocol::printable_text)
+            .and_then(protocol::firmware_string)
         {
             return Some(text);
         }
         self.feature_report(0x01, 32)
             .ok()
             .as_deref()
-            .and_then(protocol::printable_text)
+            .and_then(protocol::firmware_string)
     }
 
     /// Send `VER` and collect input reports for `window`.

@@ -5,7 +5,7 @@ use streamdock_core::protocol::{
     self, clear_all, clear_key, firmware_query, heartbeat, image_chunks, image_header, qucmd,
     refresh, session_hello, set_brightness, sleep, upload_end, wake, LogoKind,
 };
-use streamdock_core::{Model, PanelSize, Position, MODEL_293SV3, REPORT_ID, REPORT_SIZE};
+use streamdock_core::{image_util, Model, MODEL_293SV3, REPORT_ID, REPORT_SIZE};
 
 /// Parse the vendor capture notation `00 43 52 54 ...` into bytes.
 #[expect(
@@ -122,7 +122,7 @@ fn every_physical_control_has_a_unique_display_id() {
             cell.output_id
         );
         seen.push(cell.output_id);
-        assert_eq!(cell.size, model.image_size(cell.logical));
+        assert_eq!(Some(cell.size), model.image_size(cell.logical));
         assert_eq!(
             cell.output_id,
             model.output_id(cell.logical).expect("in range")
@@ -133,10 +133,19 @@ fn every_physical_control_has_a_unique_display_id() {
 
 #[test]
 fn the_panel_sizes_are_the_ones_the_firmware_accepts() {
-    assert_eq!(MODEL_293SV3.image_size(0), PanelSize::new(95, 95));
-    assert_eq!(MODEL_293SV3.image_size(14), PanelSize::new(95, 95));
-    assert_eq!(MODEL_293SV3.image_size(15), PanelSize::new(80, 80));
-    assert_eq!(MODEL_293SV3.image_size(17), PanelSize::new(80, 80));
+    let size = |logical| MODEL_293SV3.image_size(logical).expect("in range");
+    assert_eq!((size(0).width, size(0).height), (95, 95));
+    assert_eq!((size(14).width, size(14).height), (95, 95));
+    assert_eq!((size(15).width, size(15).height), (80, 80));
+    assert_eq!((size(17).width, size(17).height), (80, 80));
+}
+
+#[test]
+fn a_control_that_does_not_exist_has_no_size() {
+    let model = MODEL_293SV3;
+    assert_eq!(model.image_size(model.key_count()), None);
+    assert_eq!(model.image_size(usize::MAX), None);
+    assert!(image_util::test_card(model, model.key_count()).is_err());
 }
 
 #[test]
@@ -146,7 +155,8 @@ fn the_status_strip_sits_to_the_right_of_the_grid() {
         assert_eq!(position.column, 5, "side cells live outside the 5x3 grid");
         assert_eq!(position.row, logical - 15);
     }
-    assert_eq!(MODEL_293SV3.position(14), Some(Position::new(2, 4)));
+    let last_key = MODEL_293SV3.position(14).expect("bottom-right key");
+    assert_eq!((last_key.row, last_key.column), (2, 4));
 }
 
 #[test]

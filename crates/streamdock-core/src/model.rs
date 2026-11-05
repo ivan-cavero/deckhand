@@ -22,6 +22,9 @@ pub const SIDE_CELL_COUNT: usize = 3;
 pub const TOTAL_CONTROLS: usize = MAIN_KEY_COUNT + SIDE_CELL_COUNT;
 
 /// Square pixel size of one panel.
+///
+/// Only the model can name a valid size; the constructor is crate-private so a
+/// zero or nonsense size cannot reach the encoder from outside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelSize {
@@ -30,8 +33,9 @@ pub struct PanelSize {
 }
 
 impl PanelSize {
-    #[must_use]
-    pub const fn new(width: u32, height: u32) -> Self {
+    /// Both dimensions must be non-zero: a zero panel cannot be resized into.
+    const fn new(width: u32, height: u32) -> Self {
+        debug_assert!(width > 0 && height > 0, "panel dimensions must be non-zero");
         Self { width, height }
     }
 }
@@ -52,8 +56,9 @@ pub struct Position {
 }
 
 impl Position {
-    #[must_use]
-    pub const fn new(row: usize, column: usize) -> Self {
+    /// Positions come from [`Model::cell`]; building one by hand would let a
+    /// control claim a grid cell that does not exist.
+    const fn new(row: usize, column: usize) -> Self {
         Self { row, column }
     }
 }
@@ -195,7 +200,7 @@ impl Model {
             logical,
             position,
             output_id,
-            size: self.image_size(logical),
+            size: Model::panel_size(logical)?,
             side: self.is_side(logical),
         })
     }
@@ -215,14 +220,22 @@ impl Model {
     ///
     /// The three cells in the right-hand strip are 80x80; the 15 main keys are
     /// 95x95. The firmware expects the JPEG in the panel's native orientation,
-    /// which [`crate::image_util::prepare_for_panel`] handles. Out-of-range
-    /// indices are treated as main keys; callers that care validate first.
+    /// which [`crate::image_util::prepare_for_panel`] handles.
+    ///
+    /// Returns `None` for an index outside `0..key_count()`, so a bad index
+    /// cannot be painted at a plausible-looking size.
     #[must_use]
-    pub fn image_size(self, logical: usize) -> PanelSize {
-        if self.is_side(logical) {
-            SIDE_CELL_SIZE
-        } else {
-            MAIN_KEY_SIZE
+    pub fn image_size(self, logical: usize) -> Option<PanelSize> {
+        Model::panel_size(logical)
+    }
+
+    /// Size rule itself, without the index check that [`Model::cell`] already
+    /// performed.
+    fn panel_size(logical: usize) -> Option<PanelSize> {
+        match logical {
+            0..MAIN_KEY_COUNT => Some(MAIN_KEY_SIZE),
+            MAIN_KEY_COUNT..TOTAL_CONTROLS => Some(SIDE_CELL_SIZE),
+            _ => None,
         }
     }
 
@@ -306,8 +319,14 @@ mod tests {
             };
             assert_eq!(cell.size, expected, "logical {logical}");
         }
-        assert_eq!(model.image_size(15).to_string(), "80x80");
-        assert_eq!(model.image_size(0).to_string(), "95x95");
+        assert_eq!(
+            model.image_size(15).map(|size| size.to_string()),
+            Some("80x80".to_owned())
+        );
+        assert_eq!(
+            model.image_size(0).map(|size| size.to_string()),
+            Some("95x95".to_owned())
+        );
     }
 
     #[test]

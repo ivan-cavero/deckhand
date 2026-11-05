@@ -19,16 +19,18 @@ research/              vendor HID captures, firmware strings, extracted symbols
 ## Using the driver
 
 ```rust
-use streamdock_core::{device, image_util, PanelSize};
+use streamdock_core::{device, image_util};
 
 let deck = device::open_first()?;
 deck.begin_session(80)?;                    // wake, brightness, hello, clear
-let token = image_util::test_card(deck.model(), 0);
-deck.set_key_image(0, &token)?;             // encodes and uploads one key
+let card = image_util::test_card(deck.model(), 0)?;
+deck.set_key_image(0, &card)?;              // encodes and uploads one key
 ```
 
 Errors are one `streamdock_core::Error` enum, and every variant carries the
-value that failed. Nothing in the library panics on a fallible path.
+value that failed. Nothing in the library panics on a fallible path, and every
+index into the panel is checked: `cell`, `output_id`, `image_size` and the write
+methods all return `None` or `UnknownControl` for a control that does not exist.
 
 ## The probe CLI
 

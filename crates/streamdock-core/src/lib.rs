@@ -45,7 +45,10 @@ pub enum Error {
     MissingVendorInterface { path: String },
 
     /// The caller asked for a control this model does not have.
-    #[error("logical control {logical} does not exist on {model}; valid range is 0..{count}", count = model.key_count())]
+    #[error(
+        "logical control {logical} does not exist on {model}; valid range is 0..={last}",
+        last = model.key_count().saturating_sub(1)
+    )]
     UnknownControl { logical: usize, model: Model },
 
     /// A JPEG exceeded what the firmware accepts.

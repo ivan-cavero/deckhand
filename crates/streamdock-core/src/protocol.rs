@@ -119,16 +119,9 @@ pub fn upload_end() -> Report {
 /// bricked sibling models, so nothing in this driver sends it on its own.
 #[must_use]
 pub fn logo_header(length: usize, kind: LogoKind) -> Report {
-    let length = u32::try_from(length).unwrap_or(u32::MAX);
+    let length = u32::try_from(length).unwrap_or(u32::MAX).to_be_bytes();
     command(&[
-        b'L',
-        b'O',
-        b'G',
-        (length >> 24) as u8,
-        (length >> 16) as u8,
-        (length >> 8) as u8,
-        length as u8,
-        kind as u8,
+        b'L', b'O', b'G', length[0], length[1], length[2], length[3], kind as u8,
     ])
 }
 
@@ -264,14 +257,19 @@ pub fn parse_input(report: &[u8]) -> Option<KeyInput> {
     })
 }
 
-/// Pull the longest printable ASCII run out of an input report.
+/// Pull the firmware string out of an input report.
 ///
-/// Firmware strings arrive as a plain byte run (`V3.HSV293S.02.009`), but some
-/// vendor reports are UTF-16LE. Both are handled: NUL-interleaved text is
-/// decoded as UTF-16LE first. Runs shorter than three characters are ignored
-/// because they are packet noise, not a version string.
+/// This 293SV3 reports `V3.HSV293S.02.009` as a plain ASCII run. Sibling models
+/// and the USB descriptor strings arrive as UTF-16LE (`H\0O\0T\0...`), so both
+/// shapes are tried and the longer readable run wins. A run shorter than three
+/// characters is packet noise, not a version.
+///
+/// The UTF-16 rule is a heuristic: a buffer counts as UTF-16LE when at least
+/// four of its first sixteen byte pairs have a zero high byte. Plain ASCII text
+/// never satisfies that, so the two shapes do not shadow each other in
+/// practice.
 #[must_use]
-pub fn printable_text(report: &[u8]) -> Option<String> {
+pub fn firmware_string(report: &[u8]) -> Option<String> {
     let ascii = longest_ascii_run(report);
     let utf16 = longest_ascii_run(&decode_utf16le(report));
     match (ascii, utf16) {
@@ -490,27 +488,27 @@ mod tests {
     }
 
     #[test]
-    fn printable_text_extracts_the_firmware_string() {
+    fn firmware_string_extracts_the_firmware_string() {
         let mut report = [0u8; 64];
         report[2..19].copy_from_slice(b"V3.HSV293S.02.009");
         assert_eq!(
-            printable_text(&report).as_deref(),
+            firmware_string(&report).as_deref(),
             Some("V3.HSV293S.02.009")
         );
     }
 
     #[test]
-    fn printable_text_decodes_utf16le_strings() {
+    fn firmware_string_decodes_utf16le_strings() {
         let utf16: Vec<u8> = "HOTSPOTEKUSB"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
-        assert_eq!(printable_text(&utf16).as_deref(), Some("HOTSPOTEKUSB"));
+        assert_eq!(firmware_string(&utf16).as_deref(), Some("HOTSPOTEKUSB"));
     }
 
     #[test]
-    fn printable_text_ignores_short_noise() {
-        assert_eq!(printable_text(&[0, 0, b'A', b'B', 0, 0]), None);
-        assert_eq!(printable_text(&[0u8; 32]), None);
+    fn firmware_string_ignores_short_noise() {
+        assert_eq!(firmware_string(&[0, 0, b'A', b'B', 0, 0]), None);
+        assert_eq!(firmware_string(&[0u8; 32]), None);
     }
 }

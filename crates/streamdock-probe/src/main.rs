@@ -9,7 +9,9 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use streamdock_core::{device, image_util, protocol, DeviceInfo, Error, Model, StreamDockDevice};
+use streamdock_core::{
+    device, image_util, protocol, Cell, DeviceInfo, Error, Model, StreamDockDevice,
+};
 
 /// How long the watch commands listen before returning.
 const WATCH_TIME: Duration = Duration::from_secs(90);
@@ -187,7 +189,7 @@ fn print_version() -> CliResult {
                 report.len(),
                 &report[..shown]
             );
-            if let Some(text) = protocol::printable_text(report) {
+            if let Some(text) = protocol::firmware_string(report) {
                 println!("  text: {text}");
             }
         }
@@ -235,7 +237,7 @@ fn one_key(logical: usize) -> CliResult {
 
     device.wake()?;
     device.set_brightness(TEST_BRIGHTNESS)?;
-    let card = image_util::test_card(model, logical);
+    let card = image_util::test_card(model, logical)?;
     let jpeg = image_util::encode_for_device(&card, cell.size)?;
     println!(
         "Sending logical {} (row {}, col {}, display id {}), {} bytes",
@@ -257,23 +259,50 @@ fn test_pattern() -> CliResult {
     device.set_brightness(TEST_BRIGHTNESS)?;
     device.clear_all()?;
 
+    // Paint every key even if one fails: a single bad frame should not leave
+    // the rest of the panel blank, and the report should say which ones failed.
+    let mut failures = Vec::new();
     for cell in model.cells() {
-        let card = image_util::test_card(model, cell.logical);
-        let jpeg = image_util::encode_for_device(&card, cell.size)?;
-        println!(
-            "key {:>2} -> row {} col {} display id {}, {jpeg} bytes",
-            cell.logical + 1,
-            cell.position.row + 1,
-            cell.position.column + 1,
-            cell.output_id,
-            jpeg = jpeg.len()
-        );
-        device.set_key_jpeg(cell.logical, &jpeg)?;
+        match paint_test_card(&device, model, cell) {
+            Ok(bytes) => println!(
+                "key {:>2} -> row {} col {} display id {}, {bytes} bytes",
+                cell.logical + 1,
+                cell.position.row + 1,
+                cell.position.column + 1,
+                cell.output_id,
+            ),
+            Err(error) => {
+                eprintln!("key {:>2} failed: {error}", cell.logical + 1);
+                failures.push(cell.logical + 1);
+            }
+        }
     }
 
-    device.refresh()?;
+    if let Err(error) = device.refresh() {
+        eprintln!("commit failed: {error}");
+        failures.push(0);
+    }
+
     println!("\nTest pattern sent. Look at the panel and press keys.");
-    watch_events(&device, "key")
+    watch_events(&device, "key")?;
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::usage(format!(
+            "{} of {} keys did not paint: {failures:?}",
+            failures.len(),
+            model.key_count()
+        )))
+    }
+}
+
+/// Encode and upload one test card, returning the JPEG size for the log line.
+fn paint_test_card(device: &StreamDockDevice, model: Model, cell: Cell) -> Result<usize, Error> {
+    let card = image_util::test_card(model, cell.logical)?;
+    let jpeg = image_util::encode_for_device(&card, cell.size)?;
+    device.set_key_jpeg(cell.logical, &jpeg)?;
+    Ok(jpeg.len())
 }
 
 fn print_events(label: &str) -> CliResult {
