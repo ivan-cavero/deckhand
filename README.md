@@ -32,6 +32,15 @@ value that failed. Nothing in the library panics on a fallible path, and every
 index into the panel is checked: `cell`, `output_id`, `image_size` and the write
 methods all return `None` or `UnknownControl` for a control that does not exist.
 
+### Features
+
+`serde` is off by default; enable it when the types need to cross a JSON or IPC
+boundary:
+
+```toml
+streamdock-core = { path = "crates/streamdock-core", features = ["serde"] }
+```
+
 ## The probe CLI
 
 ```

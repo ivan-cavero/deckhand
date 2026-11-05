@@ -12,6 +12,25 @@
 //!
 //! Key images are JPEG-compressed, uploaded with a `BAT` header followed by
 //! 1024-byte chunks and committed with `STP`.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use streamdock_core::{device, image_util};
+//!
+//! # fn main() -> Result<(), streamdock_core::Error> {
+//! let deck = device::open_first()?;
+//! deck.begin_session(80)?;              // wake, brightness, hello, clear
+//!
+//! let card = image_util::test_card(deck.model(), 0)?;
+//! deck.set_key_image(0, &card)?;         // encodes and uploads one key
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Every step returns [`Error`]; a missing or unplugged panel is
+//! [`Error::NotFound`], and an index outside the panel is
+//! [`Error::UnknownControl`]. No step panics.
 
 pub mod device;
 pub mod image_util;
@@ -33,16 +52,12 @@ pub use protocol::{
 #[non_exhaustive]
 pub enum Error {
     /// The HID backend failed. The device handle is no longer trustworthy.
-    #[error("HID error: {0}")]
+    #[error("hid error: {0}")]
     Hid(#[from] hidapi::HidError),
 
     /// No supported Stream Dock is attached.
-    #[error("no supported Stream Dock device found (VID {expected_vendor_id:04x})")]
+    #[error("no supported Stream Dock device found (vid {expected_vendor_id:04x})")]
     NotFound { expected_vendor_id: u16 },
-
-    /// The device is attached but exposes no vendor-defined control interface.
-    #[error("device {path} has no writable vendor HID interface")]
-    MissingVendorInterface { path: String },
 
     /// The caller asked for a control this model does not have.
     #[error(
@@ -52,7 +67,7 @@ pub enum Error {
     UnknownControl { logical: usize, model: Model },
 
     /// A JPEG exceeded what the firmware accepts.
-    #[error("JPEG is {len} bytes, which exceeds the {limit}-byte device limit")]
+    #[error("jpeg is {len} bytes, which exceeds the {limit}-byte device limit")]
     ImageTooLarge { len: usize, limit: usize },
 
     /// The image could not be decoded or encoded.
@@ -60,15 +75,15 @@ pub enum Error {
     Image(#[from] image::ImageError),
 
     /// Reading or writing to the device failed at the OS level.
-    #[error("I/O error: {0}")]
+    #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 
     /// A HID write accepted fewer bytes than were offered.
-    #[error("short HID write: wrote {written} of {expected} bytes")]
+    #[error("short hid write: wrote {written} of {expected} bytes")]
     ShortWrite { written: usize, expected: usize },
 
     /// A device path could not be turned into a C string.
-    #[error("HID path contains a NUL byte: {0}")]
+    #[error("hid path contains a nul byte: {0}")]
     InvalidPath(#[from] std::ffi::NulError),
 }
 

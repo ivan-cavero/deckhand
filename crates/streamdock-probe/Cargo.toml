@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-streamdock-core = { path = "../streamdock-core" }
+streamdock-core = { path = "../streamdock-core", features = ["serde"] }
 
 [lints]
 workspace = true

@@ -8,6 +8,7 @@ use std::ffi::CString;
 use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice};
+#[cfg(feature = "serde")]
 use serde::Serialize;
 
 use crate::model::{Cell, Model, Position, USAGE_ID, USAGE_PAGE, VENDOR_ID};
@@ -22,8 +23,9 @@ const MAX_SLICE: Duration = Duration::from_millis(250);
 const MAX_FIRMWARE_REPORTS: usize = 8;
 
 /// One HID interface exposed by a supported device.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct DeviceInfo {
     pub path: String,
     pub vendor_id: u16,
@@ -49,8 +51,9 @@ impl DeviceInfo {
 }
 
 /// A decoded key edge, with its place on the panel resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct InputEvent {
     pub key_id: u8,
     pub logical: Option<usize>,

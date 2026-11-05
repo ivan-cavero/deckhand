@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 pub const VENDOR_ID: u16 = 0x6603;
@@ -25,8 +26,9 @@ pub const TOTAL_CONTROLS: usize = MAIN_KEY_COUNT + SIDE_CELL_COUNT;
 ///
 /// Only the model can name a valid size; the constructor is crate-private so a
 /// zero or nonsense size cannot reach the encoder from outside.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct PanelSize {
     pub width: u32,
     pub height: u32,
@@ -48,8 +50,9 @@ impl fmt::Display for PanelSize {
 
 /// Position of a control in the on-screen mirror: main keys use columns 0..5,
 /// and the status cells use column 5 with one row each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct Position {
     pub row: usize,
     pub column: usize,
@@ -64,8 +67,9 @@ impl Position {
 }
 
 /// One addressable control on a panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct Cell {
     /// Zero-based index over the whole panel, row-major for the main grid.
     pub logical: usize,
@@ -78,8 +82,9 @@ pub struct Cell {
 }
 
 /// A physical Stream Dock model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum Model {
     /// Mirabox / HotSpot Stream Dock 293SV3.
     ///

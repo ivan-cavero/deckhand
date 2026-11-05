@@ -2,13 +2,18 @@
 name = "streamdock-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 rust-version.workspace = true
+license.workspace = true
+description = "Driver for Mirabox / HotSpot Stream Dock 293SV3 HID panels"
+
+[features]
+# Serde is additive and opt-in: talking to a panel does not need it.
+serde = ["dep:serde"]
 
 [dependencies]
 hidapi = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
 
 [lints]
