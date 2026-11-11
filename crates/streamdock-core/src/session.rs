@@ -28,8 +28,9 @@ use crate::protocol::HEARTBEAT_INTERVAL;
 use crate::{Error, Result};
 
 /// Longest single blocking read the worker issues before checking the stop
-/// flag and the heartbeat timer. Also bounds how long [`DeckSession::stop`]
-/// can take to join the worker.
+/// flag and the heartbeat timer. This bounds the join in [`DeckSession::stop`]
+/// while the panel is **connected**; a worker that is mid-reconnect also waits
+/// out [`RECONNECT_DELAY`] and its own open attempt first.
 const READ_SLICE: Duration = Duration::from_millis(250);
 /// Pause between reconnect attempts while the panel is gone.
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
@@ -54,6 +55,10 @@ pub enum DeckEvent {
     Key(InputEvent),
     /// The panel came back after being lost. Whatever was on it is gone:
     /// unplugging cuts power, so the app must repaint.
+    ///
+    /// The worker has already replayed the connect handshake, which also sets
+    /// the brightness to [`HANDSHAKE_BRIGHTNESS`]; re-apply the user's
+    /// brightness in response to this event if it differs.
     Reconnected,
     /// The panel went away, with the failure that revealed it.
     Disconnected(Error),
@@ -211,8 +216,7 @@ fn run(
                 }
             }
             // `read_event` returns `None` both on a timeout and on a report it
-            // does not model. The reader uses `read_raw` so the two stay
-            // distinct; see `read_worker_event`.
+            // does not model, so nothing is sent to the caller in either case.
             Ok(None) => {}
             Err(error) => {
                 if !recover(&mut reader, info, writer, state, events, stop, error) {
@@ -224,27 +228,23 @@ fn run(
         }
 
         if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-            let ok = match lock(writer) {
-                Ok(guard) => guard
-                    .as_ref()
-                    .is_some_and(|device| device.heartbeat().is_ok()),
+            // Keep the real cause: a heartbeat can fail because the panel was
+            // unplugged, the pipe broke, or a short write was accepted, and
+            // those deserve different messages.
+            let failure = match lock(writer) {
+                Ok(guard) => guard.as_ref().map_or_else(
+                    || Some(Error::Disconnected),
+                    |device| device.heartbeat().err(),
+                ),
                 Err(error) => {
                     let _ = events.send(DeckEvent::Disconnected(error));
                     return;
                 }
             };
-            if !ok
-                && !recover(
-                    &mut reader,
-                    info,
-                    writer,
-                    state,
-                    events,
-                    stop,
-                    Error::Disconnected,
-                )
-            {
-                return;
+            if let Some(error) = failure {
+                if !recover(&mut reader, info, writer, state, events, stop, error) {
+                    return;
+                }
             }
             last_heartbeat = Instant::now();
         }
@@ -285,6 +285,18 @@ fn recover(
         let Ok(fresh) = reopened else {
             continue;
         };
+
+        // A panel that was just replugged boots back into its demo loop, which
+        // routes key presses to the keyboard interface and makes the vendor one
+        // look silent. Replay the same handshake `open` sends, for the same
+        // reason; if it fails, treat the panel as still down and keep retrying.
+        if fresh
+            .begin_session_preserving(HANDSHAKE_BRIGHTNESS)
+            .is_err()
+        {
+            continue;
+        }
+
         let Ok(fresh_reader) = StreamDockDevice::open_reader(info) else {
             continue;
         };

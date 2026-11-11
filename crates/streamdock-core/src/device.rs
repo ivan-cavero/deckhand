@@ -4,8 +4,9 @@
 //! (usage page `0xFFA0`) that carries this protocol, and a plain keyboard. Only
 //! the former is used.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -26,6 +27,58 @@ use crate::{Error, Result};
 /// is only needed to turn a path into a handle, so it is built once and shared.
 static HID_CONTEXT: Mutex<Option<HidApi>> = Mutex::new(None);
 
+/// Upper bound on cached frames.
+///
+/// A profile rarely uses more than the panel's 18 controls, so this leaves
+/// room for a few profiles. Generated frames (a clock, an animation) are
+/// never looked up twice, so an unbounded map would grow with content that is
+/// new every frame instead of converging on a working set.
+const MAX_CACHED_FRAMES: usize = 64;
+
+/// The byte-level HID backend, behind a trait so the driver's own logic can be
+/// tested without a physical panel.
+///
+/// The method names and signatures mirror [`HidDevice`] exactly, so the trait
+/// is invisible in every call site inside this module. Only the four
+/// operations the driver actually uses are here; nothing is added "for
+/// completeness".
+trait Transport: fmt::Debug + Send {
+    fn write(&self, data: &[u8]) -> std::result::Result<usize, hidapi::HidError>;
+    fn read_timeout(
+        &self,
+        buffer: &mut [u8],
+        timeout_ms: i32,
+    ) -> std::result::Result<usize, hidapi::HidError>;
+    fn get_feature_report(&self, buffer: &mut [u8])
+        -> std::result::Result<usize, hidapi::HidError>;
+    fn get_input_report(&self, buffer: &mut [u8]) -> std::result::Result<usize, hidapi::HidError>;
+}
+
+impl Transport for HidDevice {
+    fn write(&self, data: &[u8]) -> std::result::Result<usize, hidapi::HidError> {
+        HidDevice::write(self, data)
+    }
+
+    fn read_timeout(
+        &self,
+        buffer: &mut [u8],
+        timeout_ms: i32,
+    ) -> std::result::Result<usize, hidapi::HidError> {
+        HidDevice::read_timeout(self, buffer, timeout_ms)
+    }
+
+    fn get_feature_report(
+        &self,
+        buffer: &mut [u8],
+    ) -> std::result::Result<usize, hidapi::HidError> {
+        HidDevice::get_feature_report(self, buffer)
+    }
+
+    fn get_input_report(&self, buffer: &mut [u8]) -> std::result::Result<usize, hidapi::HidError> {
+        HidDevice::get_input_report(self, buffer)
+    }
+}
+
 /// Pay the one-time hidapi initialization cost now.
 ///
 /// In a GUI this belongs off the main thread: it is ~170 ms of work that
@@ -42,11 +95,17 @@ pub fn warm_up() -> Result<()> {
 
 /// Run `action` with the process-wide hidapi context, creating it on first use.
 fn with_hid_context<T>(action: impl FnOnce(&HidApi) -> Result<T>) -> Result<T> {
+    with_hid_context_mut(|api| action(api))
+}
+
+/// Run `action` with the context mutably, for the one operation that needs it:
+/// refreshing the device list in place instead of building a second context.
+fn with_hid_context_mut<T>(action: impl FnOnce(&mut HidApi) -> Result<T>) -> Result<T> {
     let mut guard = HID_CONTEXT.lock().map_err(|_| Error::HidContextPoisoned)?;
     if guard.is_none() {
         *guard = Some(HidApi::new()?);
     }
-    let api = guard.as_ref().ok_or(Error::HidContextPoisoned)?;
+    let api = guard.as_mut().ok_or(Error::HidContextPoisoned)?;
     action(api)
 }
 
@@ -62,17 +121,27 @@ const MAX_FIRMWARE_REPORTS: usize = 8;
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct DeviceInfo {
+    /// Platform device path, as hidapi reports it.
     pub path: String,
+    /// USB vendor id.
     pub vendor_id: u16,
+    /// USB product id.
     pub product_id: u16,
+    /// Device serial number, when the descriptor exposes one.
     pub serial_number: Option<String>,
+    /// Manufacturer string from the descriptor.
     pub manufacturer: Option<String>,
+    /// Product string from the descriptor.
     pub product: Option<String>,
     /// USB `bcdDevice`. This is not the firmware string.
     pub release_number: u16,
+    /// HID usage page of this interface.
     pub usage_page: u16,
+    /// HID usage id of this interface.
     pub usage: u16,
+    /// USB interface number this HID interface belongs to.
     pub interface_number: i32,
+    /// Model matched from the vendor and product ids.
     pub model: Model,
 }
 
@@ -95,9 +164,13 @@ impl DeviceInfo {
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct InputEvent {
+    /// The id the panel reports, not the logical index.
     pub key_id: u8,
+    /// Logical control this id maps to, when the model knows it.
     pub logical: Option<usize>,
+    /// Place on the on-screen mirror, resolved from the model.
     pub position: Option<Position>,
+    /// `true` for a press, `false` for a release.
     pub pressed: bool,
     /// How long the key had been down, set on a release when the matching
     /// press was seen. `None` on a press, on the first event for a key, and
@@ -172,30 +245,37 @@ impl KeyTracker {
 
 /// Enumerate every HID interface exposed by a supported Stream Dock.
 ///
+/// Reuses the process-wide context and refreshes its device list, instead of
+/// building a second context: a cold start that calls [`warm_up`] and then
+/// enumerates would otherwise pay the platform initialization twice.
+///
 /// # Errors
 ///
-/// Returns [`Error::Hid`] if the platform HID API cannot be initialized.
+/// Returns [`Error::Hid`] if the platform HID API cannot be initialized or
+/// the device list cannot be refreshed.
 pub fn enumerate_all() -> Result<Vec<DeviceInfo>> {
-    let api = HidApi::new()?;
-    Ok(api
-        .device_list()
-        .filter_map(|device| {
-            let model = Model::from_ids(device.vendor_id(), device.product_id())?;
-            Some(DeviceInfo {
-                path: device.path().to_string_lossy().into_owned(),
-                vendor_id: device.vendor_id(),
-                product_id: device.product_id(),
-                serial_number: device.serial_number().map(str::to_owned),
-                manufacturer: device.manufacturer_string().map(str::to_owned),
-                product: device.product_string().map(str::to_owned),
-                release_number: device.release_number(),
-                usage_page: device.usage_page(),
-                usage: device.usage(),
-                interface_number: device.interface_number(),
-                model,
+    with_hid_context_mut(|api| {
+        api.refresh_devices()?;
+        Ok(api
+            .device_list()
+            .filter_map(|device| {
+                let model = Model::from_ids(device.vendor_id(), device.product_id())?;
+                Some(DeviceInfo {
+                    path: device.path().to_string_lossy().into_owned(),
+                    vendor_id: device.vendor_id(),
+                    product_id: device.product_id(),
+                    serial_number: device.serial_number().map(str::to_owned),
+                    manufacturer: device.manufacturer_string().map(str::to_owned),
+                    product: device.product_string().map(str::to_owned),
+                    release_number: device.release_number(),
+                    usage_page: device.usage_page(),
+                    usage: device.usage(),
+                    interface_number: device.interface_number(),
+                    model,
+                })
             })
-        })
-        .collect())
+            .collect())
+    })
 }
 
 /// Enumerate only the vendor-defined command interfaces.
@@ -246,15 +326,16 @@ pub fn open_first() -> Result<StreamDockDevice> {
 /// [`StreamDockDevice::open_reader`] when you need a dedicated input thread.
 #[derive(Debug)]
 pub struct StreamDockDevice {
-    device: HidDevice,
+    device: Box<dyn Transport>,
     info: DeviceInfo,
     /// Encoded frames already produced for this panel, keyed by the hash of
     /// the source bytes and the target size.
     ///
     /// A profile switch re-encodes the same images every time; this turns
-    /// that into a lookup. The cache converges naturally because the key
-    /// space is the set of images actually used.
-    cache: Mutex<HashMap<FrameKey, Arc<Vec<u8>>>>,
+    /// that into a lookup. It is bounded because generated frames (a clock,
+    /// an animation) are new every repaint and would otherwise grow without
+    /// limit; see [`MAX_CACHED_FRAMES`].
+    cache: Mutex<FrameCache>,
     /// Which keys are down, so a release can report how long it was held.
     keys: Mutex<KeyTracker>,
 }
@@ -264,6 +345,42 @@ pub struct StreamDockDevice {
 struct FrameKey {
     digest: u64,
     size: crate::PanelSize,
+}
+
+/// A bounded map of encoded frames.
+///
+/// Insertion order is tracked alongside the map so the oldest frame is the
+/// one evicted when the cache is full. That keeps memory flat for content that
+/// is never reused (a clock or an animation), where a plain `HashMap` would
+/// grow without bound.
+#[derive(Debug, Default)]
+struct FrameCache {
+    frames: HashMap<FrameKey, Arc<Vec<u8>>>,
+    order: VecDeque<FrameKey>,
+}
+
+impl FrameCache {
+    fn get(&self, key: &FrameKey) -> Option<Arc<Vec<u8>>> {
+        self.frames.get(key).cloned()
+    }
+
+    /// Store `frame`, evicting the oldest entry when the cache is full.
+    ///
+    /// A key that is already cached keeps its place in the eviction order: it
+    /// is still the same bytes, so its age does not change.
+    fn insert(&mut self, key: FrameKey, frame: Arc<Vec<u8>>) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.frames.entry(key) {
+            entry.insert(frame);
+            return;
+        }
+        while self.order.len() >= MAX_CACHED_FRAMES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.frames.remove(&oldest);
+            }
+        }
+        self.order.push_back(key);
+        self.frames.insert(key, frame);
+    }
 }
 
 /// Content hash of an image's pixels.
@@ -281,7 +398,40 @@ fn frame_digest(image: &image::DynamicImage) -> u64 {
     hasher.finish()
 }
 
+/// USB metadata for a device whose interface was never enumerated.
+///
+/// Only the path and the model are known, so the identity fields are derived
+/// from the model rather than hardcoded: a second model would otherwise inherit
+/// this panel's ids.
+fn info_for_path(path: &str, model: Model) -> DeviceInfo {
+    DeviceInfo {
+        path: path.to_owned(),
+        vendor_id: model.vendor_id(),
+        product_id: model.product_id(),
+        serial_number: None,
+        manufacturer: None,
+        product: None,
+        release_number: 0,
+        usage_page: model.usage_page(),
+        usage: model.usage_id(),
+        interface_number: 0,
+        model,
+    }
+}
+
 impl StreamDockDevice {
+    /// Build a handle over a synthetic transport. Test-only: the real handle
+    /// always comes from [`StreamDockDevice::open`].
+    #[cfg(test)]
+    fn with_transport(transport: Box<dyn Transport>, model: Model) -> Self {
+        Self {
+            device: transport,
+            info: info_for_path("mock", model),
+            cache: Mutex::new(FrameCache::default()),
+            keys: Mutex::new(KeyTracker::new(model)),
+        }
+    }
+
     /// Open a handle for writing.
     ///
     /// Does not enumerate. The path is already known, and a full HID
@@ -300,9 +450,9 @@ impl StreamDockDevice {
             let device = api.open_path(&path)?;
             device.set_blocking_mode(true)?;
             Ok(Self {
-                device,
+                device: Box::new(device),
                 info: info.clone(),
-                cache: Mutex::new(HashMap::new()),
+                cache: Mutex::new(FrameCache::default()),
                 keys: Mutex::new(KeyTracker::new(info.model)),
             })
         })
@@ -321,20 +471,7 @@ impl StreamDockDevice {
     /// Fails if the path is not a valid C string or the device cannot be
     /// opened.
     pub fn open_known(path: &str, model: Model) -> Result<Self> {
-        let info = DeviceInfo {
-            path: path.to_owned(),
-            vendor_id: VENDOR_ID,
-            product_id: crate::model::PRODUCT_ID_293SV3,
-            serial_number: None,
-            manufacturer: None,
-            product: None,
-            release_number: 0,
-            usage_page: USAGE_PAGE,
-            usage: USAGE_ID,
-            interface_number: 0,
-            model,
-        };
-        Self::open(&info)
+        Self::open(&info_for_path(path, model))
     }
 
     /// Open a second handle to the same interface, suitable for a blocking
@@ -347,11 +484,13 @@ impl StreamDockDevice {
         Self::open(info)
     }
 
+    /// The device this handle was opened from.
     #[must_use]
     pub fn info(&self) -> &DeviceInfo {
         &self.info
     }
 
+    /// Model of this panel, as matched at discovery.
     #[must_use]
     pub fn model(&self) -> Model {
         self.info.model
@@ -482,12 +621,7 @@ impl StreamDockDevice {
     /// [`protocol::image_header`], the one place that builds the wire header.
     pub fn set_key_jpeg(&self, logical: usize, jpeg: &[u8]) -> Result<()> {
         let cell = self.cell(logical)?;
-
-        self.write_report(&protocol::image_header(jpeg.len(), cell.output_id)?)?;
-        for chunk in protocol::image_chunks(jpeg) {
-            self.write_report(&chunk)?;
-        }
-        self.refresh()
+        self.upload_jpeg(cell, jpeg)
     }
 
     /// Encode and upload an image to a logical key.
@@ -499,15 +633,31 @@ impl StreamDockDevice {
     pub fn set_key_image(&self, logical: usize, image: &image::DynamicImage) -> Result<()> {
         let cell = self.cell(logical)?;
         let jpeg = crate::image_util::encode_for_device(image, cell.size)?;
-        self.set_key_jpeg(cell.logical, &jpeg)
+        self.upload_jpeg(cell, &jpeg)
+    }
+
+    /// Upload one encoded JPEG for an already resolved cell and commit it.
+    ///
+    /// The single place that turns a JPEG into wire traffic, so the header,
+    /// the chunks and the commit cannot drift apart between the per-key entry
+    /// points.
+    fn upload_jpeg(&self, cell: Cell, jpeg: &[u8]) -> Result<()> {
+        self.write_report(&protocol::image_header(jpeg.len(), cell.output_id)?)?;
+        for chunk in protocol::image_chunks(jpeg) {
+            self.write_report(&chunk)?;
+        }
+        self.refresh()
     }
 
     /// Paint a whole panel in one commit.
     ///
-    /// `frames` is indexed by logical control. `None` means "no content for
-    /// this cell", which is how a profile with unassigned keys avoids wasting
-    /// bandwidth and USB time on it. Images are encoded **in parallel** and
-    /// only one `STP` is sent at the end, instead of one per key.
+    /// `frames` is indexed by logical control. `None` means **this cell is not
+    /// touched**: it keeps whatever it is already showing, so a profile with
+    /// unassigned keys avoids wasting bandwidth and USB time on it. To blank a
+    /// cell, call [`StreamDockDevice::clear_key`].
+    ///
+    /// Images are encoded **in parallel** and only one `STP` is sent at the
+    /// end, instead of one per key.
     ///
     /// This is the startup and profile-switch path: it replaces 18
     /// encode+upload+commit cycles with 18 uploads and a single commit.
@@ -535,44 +685,49 @@ impl StreamDockDevice {
             })
             .collect();
 
-        // Split cached frames from ones that still need encoding, then encode
-        // only the misses. A profile switch usually hits every single key.
-        let mut needed = Vec::new();
-        let mut keys = Vec::with_capacity(sources.len());
-        let mut cached: Vec<Option<Arc<Vec<u8>>>> = Vec::with_capacity(sources.len());
-        for (_, image, size) in &sources {
-            let key = FrameKey {
+        // Resolve every frame against the cache under one lock, then release
+        // it before encoding: encoding is milliseconds of CPU that no other
+        // thread should wait on.
+        let keys: Vec<FrameKey> = sources
+            .iter()
+            .map(|(_, image, size)| FrameKey {
                 digest: frame_digest(image),
                 size: *size,
-            };
-            let hit = self
-                .cache
-                .lock()
-                .map_err(|_| Error::HidContextPoisoned)?
-                .get(&key)
-                .cloned();
-            if hit.is_none() {
-                needed.push((*image, *size));
-            }
-            keys.push(key);
-            cached.push(hit);
-        }
+            })
+            .collect();
+        let hits: Vec<Option<Arc<Vec<u8>>>> = {
+            let cache = self.cache.lock().map_err(|_| Error::LockPoisoned)?;
+            keys.iter().map(|key| cache.get(key)).collect()
+        };
+
+        // Encode only the misses; a profile switch usually hits every key.
+        let needed: Vec<(&image::DynamicImage, crate::PanelSize)> = sources
+            .iter()
+            .zip(&hits)
+            .filter_map(|((_, image, size), hit)| hit.is_none().then_some((*image, *size)))
+            .collect();
         let fresh = crate::image_util::encode_many(&needed)?;
 
         let mut fresh = fresh.into_iter();
         let mut encoded: Vec<Arc<Vec<u8>>> = Vec::with_capacity(sources.len());
         let mut store: Vec<(FrameKey, Arc<Vec<u8>>)> = Vec::new();
-        for (key, hit) in keys.into_iter().zip(cached) {
+        for (key, hit) in keys.into_iter().zip(hits) {
             if let Some(jpeg) = hit {
                 encoded.push(jpeg);
             } else {
-                let jpeg = Arc::new(fresh.next().ok_or(Error::EncodePanicked)?);
+                let jpeg = Arc::new(fresh.next().ok_or(Error::Internal {
+                    message: "encode_many returned fewer frames than misses",
+                })?);
                 store.push((key, Arc::clone(&jpeg)));
                 encoded.push(jpeg);
             }
         }
+        // Best effort: a poisoned cache is not a reason to skip the upload, and
+        // the read above already reported a poisoned lock.
         if let Ok(mut cache) = self.cache.lock() {
-            cache.extend(store);
+            for (key, jpeg) in store {
+                cache.insert(key, jpeg);
+            }
         }
 
         for ((logical, _, _), jpeg) in sources.iter().zip(encoded) {
@@ -738,26 +893,143 @@ impl StreamDockDevice {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
     use image::{DynamicImage, Rgb, RgbImage};
 
-    use super::frame_digest;
-    use super::KeyTracker;
+    use super::{
+        frame_digest, info_for_path, FrameCache, FrameKey, KeyTracker, StreamDockDevice, Transport,
+        MAX_CACHED_FRAMES,
+    };
+    use crate::protocol::{self, Report};
     use crate::MODEL_293SV3;
+
+    /// A transport that records writes and replays canned input reports, so
+    /// the driver's write paths can be asserted byte for byte without a panel.
+    ///
+    /// Cloning it shares the same recorded state, so a test keeps a handle
+    /// after the device has taken ownership of another clone.
+    #[derive(Debug, Default, Clone)]
+    struct MockTransport {
+        state: std::sync::Arc<Mutex<MockState>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct MockState {
+        writes: Vec<Report>,
+        reads: VecDeque<Vec<u8>>,
+        short_write: Option<usize>,
+    }
+
+    impl MockTransport {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn with_reads(reports: impl IntoIterator<Item = Vec<u8>>) -> Self {
+            let transport = Self::default();
+            transport.state.lock().expect("test lock").reads = reports.into_iter().collect();
+            transport
+        }
+
+        fn writes(&self) -> Vec<Report> {
+            self.state.lock().expect("test lock").writes.clone()
+        }
+
+        /// The command word (`DIS`, `LIG`, `BAT`, ...) of every full command
+        /// report written, in order. Image chunks are not commands and are
+        /// skipped: they have no `CRT` header.
+        fn commands(&self) -> Vec<Vec<u8>> {
+            self.writes()
+                .iter()
+                .filter(|report| &report[1..4] == b"CRT")
+                .map(|report| report[6..16].to_vec())
+                .collect()
+        }
+
+        /// Number of image data reports written (those without a `CRT`
+        /// header), i.e. the JPEG chunks.
+        fn chunks(&self) -> usize {
+            self.writes()
+                .iter()
+                .filter(|report| &report[1..4] != b"CRT")
+                .count()
+        }
+    }
+
+    impl Transport for MockTransport {
+        fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+            let mut report = [0_u8; protocol::REPORT_SIZE];
+            report.copy_from_slice(data);
+            let mut state = self.state.lock().expect("test lock");
+            state.writes.push(report);
+            Ok(state.short_write.unwrap_or(data.len()))
+        }
+
+        fn read_timeout(
+            &self,
+            buffer: &mut [u8],
+            _timeout_ms: i32,
+        ) -> Result<usize, hidapi::HidError> {
+            let Some(report) = self.state.lock().expect("test lock").reads.pop_front() else {
+                return Ok(0);
+            };
+            let length = report.len().min(buffer.len());
+            buffer[..length].copy_from_slice(&report[..length]);
+            Ok(length)
+        }
+
+        fn get_feature_report(&self, _buffer: &mut [u8]) -> Result<usize, hidapi::HidError> {
+            Err(hidapi::HidError::HidApiError {
+                message: "no feature reports on this model".into(),
+            })
+        }
+
+        fn get_input_report(&self, _buffer: &mut [u8]) -> Result<usize, hidapi::HidError> {
+            Err(hidapi::HidError::HidApiError {
+                message: "no input report".into(),
+            })
+        }
+    }
+
+    /// A device over [`MockTransport`], so every write path is reachable in a
+    /// test. Returns the device and a handle on the recorded traffic.
+    fn mock_device(transport: MockTransport) -> (StreamDockDevice, MockTransport) {
+        let device = StreamDockDevice::with_transport(Box::new(transport.clone()), MODEL_293SV3);
+        (device, transport)
+    }
+
+    /// An ACK input report for one key edge, in the shape Windows delivers:
+    /// a leading zero report id and `ACK` at bytes 1..4.
+    fn ack(key_id: u8, pressed: bool) -> Vec<u8> {
+        let mut report = vec![0_u8; 512];
+        report[1..4].copy_from_slice(b"ACK");
+        report[6..8].copy_from_slice(b"OK");
+        report[10] = key_id;
+        report[11] = u8::from(pressed);
+        report
+    }
 
     #[test]
     fn a_release_reports_how_long_the_key_was_held() {
         // Hardware: a 2.70 s hold produced exactly one press and one release,
-        // so the duration has to be measured here.
+        // so the duration has to be measured here. The assertion is real: the
+        // gap below is what the tracker has to observe.
         let mut tracker = KeyTracker::new(MODEL_293SV3);
         let press = tracker.apply(13, true);
         assert!(press.pressed);
         assert_eq!(press.held, None, "a press has no duration yet");
         assert_eq!(press.logical, Some(0), "id 13 is the top-left key");
 
+        std::thread::sleep(std::time::Duration::from_millis(10));
         let release = tracker.apply(13, false);
         assert!(!release.pressed);
         let held = release.held.expect("the press was seen");
-        assert!(held >= std::time::Duration::ZERO);
+        assert!(
+            held >= std::time::Duration::from_millis(10),
+            "a 10 ms hold must be measured, got {held:?}"
+        );
     }
 
     #[test]
@@ -807,5 +1079,290 @@ mod tests {
         let mut b = RgbImage::from_pixel(95, 95, Rgb([0, 0, 0]));
         b.put_pixel(0, 0, Rgb([1, 0, 0]));
         assert_ne!(frame_digest(&a), frame_digest(&DynamicImage::ImageRgb8(b)));
+    }
+
+    // ---- Write paths, exercised through the mock transport -----------------
+    //
+    // These are the paths the hardware tests could never reach: every write
+    // entry point used to require a physical panel.
+
+    #[test]
+    fn set_key_jpeg_writes_a_bat_header_chunks_and_one_commit() {
+        let (deck, log) = mock_device(MockTransport::new());
+        let jpeg = vec![0xAB_u8; 2500];
+        deck.set_key_jpeg(0, &jpeg).expect("upload");
+
+        let commands = log.commands();
+        assert_eq!(commands.len(), 2, "one BAT header plus one STP");
+        assert_eq!(&commands[0][..3], b"BAT");
+        // Logical 0 is display id 13: the header must carry the output id, not
+        // the logical index. `BAT\0\0<hi><lo><id>` puts the id at command
+        // byte 7.
+        assert_eq!(commands[0][7], 13);
+        assert_eq!(&commands[1][..3], b"STP");
+        // 2500 bytes need three 1024-byte data reports.
+        assert_eq!(log.chunks(), 3);
+    }
+
+    #[test]
+    fn set_key_image_encodes_and_uploads_the_same_way() {
+        let (deck, log) = mock_device(MockTransport::new());
+        let card = crate::image_util::test_card(MODEL_293SV3, 0).expect("control exists");
+        deck.set_key_image(0, &card).expect("upload");
+
+        let commands = log.commands();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(&commands[0][..3], b"BAT");
+        assert_eq!(commands[0][7], 13);
+        assert_eq!(&commands[1][..3], b"STP");
+    }
+
+    #[test]
+    fn paint_panel_skips_unassigned_cells_and_commits_once() {
+        let (deck, log) = mock_device(MockTransport::new());
+        let a = crate::image_util::test_card(MODEL_293SV3, 0).expect("card 0");
+        let b = crate::image_util::test_card(MODEL_293SV3, 5).expect("card 5");
+        // Only two of the panel's 18 controls carry content.
+        deck.paint_panel(&[Some(&a), None, None, None, None, Some(&b)])
+            .expect("paint");
+
+        let commands = log.commands();
+        let bat: Vec<&Vec<u8>> = commands
+            .iter()
+            .filter(|command| &command[..3] == b"BAT")
+            .collect();
+        assert_eq!(bat.len(), 2, "only the assigned cells are uploaded");
+        // Logical 0 -> id 13, logical 5 -> id 14 (see `OUTPUT_MAP`).
+        let mut ids = vec![bat[0][7], bat[1][7]];
+        ids.sort_unstable();
+        assert_eq!(ids, vec![13, 14]);
+        // A whole-panel paint commits exactly once, not once per key.
+        assert_eq!(commands.iter().filter(|c| &c[..3] == b"STP").count(), 1);
+    }
+
+    #[test]
+    fn paint_panel_rejects_more_cells_than_the_panel_has() {
+        let (deck, log) = mock_device(MockTransport::new());
+        let card = crate::image_util::test_card(MODEL_293SV3, 0).expect("card 0");
+        let frames: Vec<Option<&DynamicImage>> = std::iter::repeat_n(Some(&card), 19).collect();
+        let error = deck.paint_panel(&frames).expect_err("19 cells");
+        assert!(matches!(
+            error,
+            crate::Error::UnknownControl { logical: 19, .. }
+        ));
+        assert!(log.writes().is_empty(), "nothing may reach the wire");
+    }
+
+    #[test]
+    fn begin_session_writes_the_captured_order() {
+        let (deck, log) = mock_device(MockTransport::new());
+        deck.begin_session(70).expect("session");
+
+        let commands = log.commands();
+        let words: Vec<&[u8]> = commands.iter().map(|c| &c[..3]).collect();
+        assert_eq!(words, vec![b"DIS", b"LIG", b"QUC", b"CLE", b"STP"]);
+        // The captured brightness byte is 0x46 (70).
+        assert_eq!(commands[1][5], 0x46);
+    }
+
+    #[test]
+    fn clearing_a_key_targets_its_display_id() {
+        let (deck, log) = mock_device(MockTransport::new());
+        deck.clear_key(0).expect("clear");
+        let commands = log.commands();
+        assert_eq!(&commands[0][..3], b"CLE");
+        assert_eq!(commands[0][6], 13, "logical 0 is display id 13");
+        assert_eq!(&commands[1][..3], b"STP");
+    }
+
+    #[test]
+    fn shutdown_restores_the_logo_then_sleeps() {
+        let (deck, log) = mock_device(MockTransport::new());
+        deck.shutdown().expect("shutdown");
+        let commands = log.commands();
+        assert_eq!(commands.len(), 2);
+        // `CLE 00 00 44 43` is the restore-logo form, not a key clear.
+        assert_eq!(&commands[0][..3], b"CLE");
+        assert_eq!(&commands[0][3..7], &[0, 0, 0x44, 0x43]);
+        assert_eq!(&commands[1][..3], b"HAN");
+    }
+
+    #[test]
+    fn a_short_write_is_reported_rather_than_ignored() {
+        let (deck, log) = mock_device(MockTransport::new());
+        log.state.lock().expect("test lock").short_write = Some(7);
+        let error = deck.wake().expect_err("the backend accepted 7 of 1025");
+        assert!(matches!(
+            error,
+            crate::Error::ShortWrite {
+                written: 7,
+                expected: protocol::REPORT_SIZE
+            }
+        ));
+    }
+
+    #[test]
+    fn read_event_reports_both_edges_with_the_hold_and_the_position() {
+        let (deck, log) = mock_device(MockTransport::with_reads([
+            ack(13, true),
+            ack(13, false),
+            ack(18, true),
+        ]));
+
+        let press = deck
+            .read_event(std::time::Duration::from_millis(10))
+            .expect("read")
+            .expect("a press");
+        assert!(press.pressed);
+        assert_eq!(press.logical, Some(0), "id 13 is the top-left key");
+        assert_eq!(press.position, MODEL_293SV3.position(0));
+        assert_eq!(press.held, None, "a press has no duration yet");
+
+        let release = deck
+            .read_event(std::time::Duration::from_millis(10))
+            .expect("read")
+            .expect("a release");
+        assert!(!release.pressed);
+        assert_eq!(release.logical, Some(0));
+        assert!(release.held.is_some(), "the release must carry a hold");
+
+        // The status strip reports ids 16..18; id 18 is the bottom cell.
+        let side = deck
+            .read_event(std::time::Duration::from_millis(10))
+            .expect("read")
+            .expect("a side press");
+        assert_eq!(side.logical, Some(17));
+
+        // Nothing left in the queue: a read times out.
+        assert!(deck
+            .read_event(std::time::Duration::from_millis(10))
+            .expect("read")
+            .is_none());
+        assert_eq!(log.chunks(), 0, "reading must not write anything");
+    }
+
+    #[test]
+    fn read_event_drops_reports_it_does_not_model() {
+        let noise = vec![0xFF_u8; 32];
+        let (deck, _log) = mock_device(MockTransport::with_reads([noise, ack(10, true)]));
+
+        let ignored = deck
+            .read_event(std::time::Duration::from_millis(10))
+            .expect("read");
+        assert!(ignored.is_none(), "a non-ACK report is not a key event");
+        let press = deck
+            .read_event(std::time::Duration::from_millis(10))
+            .expect("read")
+            .expect("a press");
+        assert_eq!(press.key_id, 10);
+        assert_eq!(press.logical, Some(1), "id 10 is the top-right key");
+    }
+
+    #[test]
+    fn reset_key_state_forgets_a_hold_that_spans_a_reconnect() {
+        let (deck, log) = mock_device(MockTransport::with_reads([
+            ack(13, true),
+            ack(18, true),
+            ack(13, false),
+        ]));
+
+        deck.read_event(std::time::Duration::from_millis(10))
+            .expect("read")
+            .expect("press");
+        assert_eq!(log.chunks(), 0);
+        deck.reset_key_state().expect("reset");
+        // The panel reports id 18 next, but the earlier press for 13 must be
+        // forgotten, so this release carries no hold.
+        let press = deck
+            .read_event(std::time::Duration::from_millis(10))
+            .expect("read")
+            .expect("a press");
+        assert_eq!(press.key_id, 18);
+        let release = deck
+            .read_event(std::time::Duration::from_millis(10))
+            .expect("read")
+            .expect("a release");
+        assert_eq!(release.key_id, 13);
+        assert_eq!(release.held, None, "a reset must break the hold");
+    }
+
+    // ---- The frame cache ---------------------------------------------------
+
+    fn frame(value: u8) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(95, 95, Rgb([value, value, value])))
+    }
+
+    fn key(value: u8) -> FrameKey {
+        FrameKey {
+            digest: frame_digest(&frame(value)),
+            size: MODEL_293SV3.image_size(0).expect("main key"),
+        }
+    }
+
+    #[test]
+    fn the_frame_cache_never_exceeds_its_cap() {
+        // Generated content (a clock, an animation) is new every frame. The
+        // cache must stay bounded instead of growing forever.
+        let mut cache = FrameCache::default();
+        let last = u8::try_from(MAX_CACHED_FRAMES).expect("fits");
+        for value in 0..=last {
+            cache.insert(key(value), std::sync::Arc::new(vec![value]));
+        }
+        assert_eq!(
+            cache.frames.len(),
+            MAX_CACHED_FRAMES,
+            "the cache must hold exactly its cap"
+        );
+        assert_eq!(cache.order.len(), MAX_CACHED_FRAMES);
+        // The oldest frame was evicted, the newest is still there.
+        assert!(cache.get(&key(0)).is_none(), "the oldest entry is evicted");
+        assert!(cache.get(&key(last)).is_some());
+    }
+
+    #[test]
+    fn reinserting_a_cached_frame_keeps_its_place_in_the_eviction_order() {
+        let mut cache = FrameCache::default();
+        let first = key(1);
+        cache.insert(first, std::sync::Arc::new(vec![1]));
+        cache.insert(key(2), std::sync::Arc::new(vec![2]));
+        cache.insert(first, std::sync::Arc::new(vec![9]));
+
+        assert_eq!(
+            cache.order.len(),
+            2,
+            "a reinsert must not duplicate the key"
+        );
+        assert_eq!(
+            cache.get(&first).map(|frame| frame[0]),
+            Some(9),
+            "the newer bytes replace the old ones"
+        );
+    }
+
+    #[test]
+    fn a_paint_reuses_bytes_from_the_cache_on_the_second_call() {
+        let (deck, log) = mock_device(MockTransport::new());
+        let card = crate::image_util::test_card(MODEL_293SV3, 0).expect("card");
+        deck.paint_panel(&[Some(&card)]).expect("first paint");
+        let first = log.writes();
+        deck.paint_panel(&[Some(&card)]).expect("second paint");
+        let second = log.writes();
+
+        // The cache only skips encoding, never the upload, so the wire traffic
+        // must be identical both times; the second half is the second paint.
+        assert_eq!(second.len(), first.len() * 2);
+        assert_eq!(second[first.len()..], first[..]);
+    }
+
+    #[test]
+    fn info_for_path_derives_the_usb_ids_from_the_model() {
+        let info = info_for_path("/dev/hidraw0", MODEL_293SV3);
+        assert_eq!(info.vendor_id, MODEL_293SV3.vendor_id());
+        assert_eq!(info.product_id, MODEL_293SV3.product_id());
+        assert_eq!(info.usage_page, MODEL_293SV3.usage_page());
+        assert_eq!(info.usage, MODEL_293SV3.usage_id());
+        // A device built from a bare path must still look like the vendor
+        // interface, or `enumerate`/`open_known` would disagree about it.
+        assert!(info.is_vendor_interface());
     }
 }

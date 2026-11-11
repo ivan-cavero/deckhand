@@ -6,7 +6,9 @@ use std::fmt;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+/// USB vendor id of the Stream Dock family.
 pub const VENDOR_ID: u16 = 0x6603;
+/// USB product id of the 293SV3.
 pub const PRODUCT_ID_293SV3: u16 = 0x1014;
 // `0x1005` is the StreamDock293V3, a different model: 800x480 canvas, 112x112
 // keys, 180-degree rotation (vendor SDK, `StreamDock293V3`). It is not this
@@ -17,9 +19,13 @@ pub const USAGE_PAGE: u16 = 0xFFA0;
 /// Usage id of the vendor-defined control interface.
 pub const USAGE_ID: u16 = 1;
 
+/// Rows of the main LCD grid.
 pub const MAIN_ROWS: usize = 3;
+/// Columns of the main LCD grid.
 pub const MAIN_COLUMNS: usize = 5;
+/// Addressable keys in the main grid.
 pub const MAIN_KEY_COUNT: usize = MAIN_ROWS * MAIN_COLUMNS;
+/// Cells in the status strip.
 pub const SIDE_CELL_COUNT: usize = 3;
 /// Every addressable control: the 15 main keys plus the 3 status cells.
 pub const TOTAL_CONTROLS: usize = MAIN_KEY_COUNT + SIDE_CELL_COUNT;
@@ -32,7 +38,9 @@ pub const TOTAL_CONTROLS: usize = MAIN_KEY_COUNT + SIDE_CELL_COUNT;
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct PanelSize {
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
 }
 
@@ -56,7 +64,9 @@ impl fmt::Display for PanelSize {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct Position {
+    /// Zero-based row. Status cells use one row each.
     pub row: usize,
+    /// Zero-based column. Status cells use column [`MAIN_COLUMNS`].
     pub column: usize,
 }
 
@@ -75,9 +85,11 @@ impl Position {
 pub struct Cell {
     /// Zero-based index over the whole panel, row-major for the main grid.
     pub logical: usize,
+    /// Place on the on-screen mirror.
     pub position: Position,
     /// Id used by `BAT`, `CLE`, and the input reports.
     pub output_id: u8,
+    /// Image size the firmware accepts for this control.
     pub size: PanelSize,
     /// True for the right-hand status strip.
     pub side: bool,
@@ -95,6 +107,7 @@ pub enum Model {
     StreamDock293Sv3,
 }
 
+/// The only model this crate currently drives.
 pub const MODEL_293SV3: Model = Model::StreamDock293Sv3;
 
 impl fmt::Display for Model {
@@ -131,13 +144,46 @@ impl Model {
         }
     }
 
+    /// Human-readable model name, e.g. `Stream Dock 293SV3`.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::StreamDock293Sv3 => "Stream Dock 293SV3",
         }
     }
+    /// USB vendor id this model enumerates as.
+    #[must_use]
+    pub fn vendor_id(self) -> u16 {
+        match self {
+            Self::StreamDock293Sv3 => VENDOR_ID,
+        }
+    }
 
+    /// USB product id this model enumerates as.
+    #[must_use]
+    pub fn product_id(self) -> u16 {
+        match self {
+            Self::StreamDock293Sv3 => PRODUCT_ID_293SV3,
+        }
+    }
+
+    /// HID usage page of the interface that carries this protocol.
+    #[must_use]
+    pub fn usage_page(self) -> u16 {
+        match self {
+            Self::StreamDock293Sv3 => USAGE_PAGE,
+        }
+    }
+
+    /// HID usage id of the interface that carries this protocol.
+    #[must_use]
+    pub fn usage_id(self) -> u16 {
+        match self {
+            Self::StreamDock293Sv3 => USAGE_ID,
+        }
+    }
+
+    /// Number of addressable controls: the main grid plus the status strip.
     #[must_use]
     pub fn key_count(self) -> usize {
         TOTAL_CONTROLS
