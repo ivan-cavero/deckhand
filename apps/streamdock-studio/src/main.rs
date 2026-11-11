@@ -19,6 +19,8 @@
 // even though the bodies only read them.
 #![allow(clippy::needless_pass_by_value)]
 
+mod config;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,7 +29,7 @@ use streamdock_core::session::DeckSession;
 use streamdock_core::{
     device, image_util, protocol, DeckEvent, DeviceInfo, Error, InputEvent, Model, StreamDockDevice,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// How often the drain loop looks for key events. Human-paced input, so 80 ms
 /// of latency is imperceptible and keeps lock ownership short.
@@ -212,6 +214,149 @@ fn set_key_from_file(
     paint_from_file(logical, path, session)
 }
 
+// ---- profiles ------------------------------------------------------------
+
+/// The stored document, plus where it came from.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigView {
+    active: Option<String>,
+    boot_background: Option<String>,
+    profiles: Vec<String>,
+    path: String,
+}
+
+fn config_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_config_dir()
+        .map_err(|error| format!("cannot resolve the config directory: {error}"))
+}
+
+fn load_config(app: &AppHandle) -> Result<config::Config, String> {
+    let dir = config_dir(app)?;
+    config::load(&dir).map_err(|error| format!("cannot read the config: {error}"))
+}
+
+#[tauri::command]
+fn read_config(app: AppHandle) -> Result<ConfigView, String> {
+    let dir = config_dir(&app)?;
+    let config = load_config(&app)?;
+    Ok(ConfigView {
+        active: config.active.clone(),
+        boot_background: config.boot_background.clone(),
+        profiles: config.profiles.keys().cloned().collect(),
+        path: config::config_path(&dir).to_string_lossy().into_owned(),
+    })
+}
+
+/// Create a profile, or return the existing one with the same name.
+#[tauri::command]
+fn create_profile(app: AppHandle, name: String) -> Result<ConfigView, String> {
+    let dir = config_dir(&app)?;
+    let mut config = config::load(&dir).map_err(|error| error.to_string())?;
+    config
+        .profiles
+        .entry(name.clone())
+        .or_insert_with(|| config::Profile::empty(&name));
+    config::save(&dir, &config).map_err(|error| error.to_string())?;
+    read_config(app)
+}
+
+#[tauri::command]
+fn delete_profile(app: AppHandle, name: String) -> Result<ConfigView, String> {
+    let dir = config_dir(&app)?;
+    let mut config = config::load(&dir).map_err(|error| error.to_string())?;
+    if config.profiles.len() <= 1 {
+        return Err("the last profile cannot be deleted".to_owned());
+    }
+    config.profiles.remove(&name);
+    if config.active.as_deref() == Some(name.as_str()) {
+        config.active = config.profiles.keys().next().cloned();
+    }
+    config::save(&dir, &config).map_err(|error| error.to_string())?;
+    read_config(app)
+}
+
+/// Assign an image to a control in a profile.
+#[tauri::command]
+fn assign_key(
+    app: AppHandle,
+    profile: String,
+    logical: usize,
+    image: String,
+) -> Result<ConfigView, String> {
+    let dir = config_dir(&app)?;
+    let mut config = config::load(&dir).map_err(|error| error.to_string())?;
+    let entry = config
+        .profiles
+        .get_mut(&profile)
+        .ok_or_else(|| format!("no profile named {profile:?}"))?;
+    entry.set(logical, &image);
+    config::save(&dir, &config).map_err(|error| error.to_string())?;
+    read_config(app)
+}
+
+/// Forget a control's assignment in a profile.
+#[tauri::command]
+fn unassign_key(app: AppHandle, profile: String, logical: usize) -> Result<ConfigView, String> {
+    let dir = config_dir(&app)?;
+    let mut config = config::load(&dir).map_err(|error| error.to_string())?;
+    let entry = config
+        .profiles
+        .get_mut(&profile)
+        .ok_or_else(|| format!("no profile named {profile:?}"))?;
+    entry.clear(logical);
+    config::save(&dir, &config).map_err(|error| error.to_string())?;
+    read_config(app)
+}
+
+/// Paint every assigned key of a profile and apply its brightness.
+///
+/// Unassigned controls are left untouched, so a sparse profile keeps whatever
+/// the panel is already showing on those cells.
+#[tauri::command]
+fn apply_profile(
+    app: AppHandle,
+    name: String,
+    session: State<'_, Shared>,
+) -> Result<usize, String> {
+    let dir = config_dir(&app)?;
+    let mut config = config::load(&dir).map_err(|error| error.to_string())?;
+    let profile = config
+        .profiles
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| format!("no profile named {name:?}"))?;
+
+    let mut images = Vec::with_capacity(profile.keys.len());
+    for slot in &profile.keys {
+        images.push(Some(
+            image::open(&slot.image).map_err(|error| text(Error::from(error)))?,
+        ));
+    }
+    let frames: Vec<Option<&image::DynamicImage>> = images.iter().map(Option::as_ref).collect();
+    let painted = images.len();
+
+    with_deck(&session, |deck| {
+        deck.set_brightness(profile.brightness)?;
+        deck.paint_panel(&frames)
+    })?;
+
+    config.active = Some(name);
+    config::save(&dir, &config).map_err(|error| error.to_string())?;
+    Ok(painted)
+}
+
+/// Record the boot background the user chose, so the app remembers it.
+#[tauri::command]
+fn remember_boot_background(app: AppHandle, path: String) -> Result<ConfigView, String> {
+    let dir = config_dir(&app)?;
+    let mut config = config::load(&dir).map_err(|error| error.to_string())?;
+    config.boot_background = Some(path);
+    config::save(&dir, &config).map_err(|error| error.to_string())?;
+    read_config(app)
+}
+
 /// Wake the panel and turn its backlight on.
 #[tauri::command]
 fn wake(session: State<'_, Shared>) -> Result<(), String> {
@@ -343,6 +488,13 @@ fn main() {
             wake,
             sleep,
             shutdown,
+            read_config,
+            create_profile,
+            delete_profile,
+            assign_key,
+            unassign_key,
+            apply_profile,
+            remember_boot_background,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|error| {

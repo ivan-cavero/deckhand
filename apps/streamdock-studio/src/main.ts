@@ -62,6 +62,11 @@ const pickBackgroundButton = el<HTMLButtonElement>("pickBackground");
 const wakeButton = el<HTMLButtonElement>("wake");
 const sleepButton = el<HTMLButtonElement>("sleep");
 const shutdownButton = el<HTMLButtonElement>("shutdown");
+const profileSelect = el<HTMLSelectElement>("profile");
+const newProfileButton = el<HTMLButtonElement>("newProfile");
+const deleteProfileButton = el<HTMLButtonElement>("deleteProfile");
+const applyProfileButton = el<HTMLButtonElement>("applyProfile");
+const configPathBox = el<HTMLSpanElement>("configPath");
 
 let connected = false;
 const keyNodes = new Map<number, HTMLDivElement>();
@@ -86,6 +91,7 @@ function setConnected(next: boolean): void {
   wakeButton.disabled = !next;
   sleepButton.disabled = !next;
   shutdownButton.disabled = !next;
+  applyProfileButton.disabled = !next;
   if (!next) {
     firmwareBox.textContent = "";
     for (const node of keyNodes.values()) {
@@ -135,6 +141,10 @@ async function pickImageForKey(logical: number): Promise<void> {
     });
     if (!picked || Array.isArray(picked)) return;
     await invoke("set_key_from_file", { logical, path: picked });
+    const profile = profileSelect.value;
+    if (profile) {
+      renderConfig(await invoke<ConfigView>("assign_key", { profile, logical, image: picked }));
+    }
     const node = keyNodes.get(logical);
     if (node) {
       node.classList.add("painted");
@@ -302,6 +312,7 @@ backgroundButton.addEventListener("click", () => {
         path,
         acknowledged: true,
       });
+      renderConfig(await invoke<ConfigView>("remember_boot_background", { path }));
       log(`boot background written (${bytes} bytes). Power-cycle to see it.`);
     } catch (error) {
       log(`boot background failed: ${String(error)}`);
@@ -330,6 +341,63 @@ shutdownButton.addEventListener("click", () => {
   );
 });
 
+interface ConfigView {
+  active: string | null;
+  bootBackground: string | null;
+  profiles: string[];
+  path: string;
+}
+
+function renderConfig(view: ConfigView): void {
+  const previous = profileSelect.value;
+  profileSelect.replaceChildren();
+  for (const name of view.profiles) {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    profileSelect.append(option);
+  }
+  const wanted = view.active ?? view.profiles[0] ?? "";
+  profileSelect.value = view.profiles.includes(previous) ? previous : wanted;
+  configPathBox.textContent = view.path;
+  deleteProfileButton.disabled = view.profiles.length <= 1;
+  if (view.bootBackground) backgroundInput.value = view.bootBackground;
+}
+
+async function refreshConfig(): Promise<void> {
+  try {
+    renderConfig(await invoke<ConfigView>("read_config"));
+  } catch (error) {
+    log(`config failed: ${String(error)}`);
+  }
+}
+
+newProfileButton.addEventListener("click", () => {
+  const name = window.prompt("Profile name");
+  if (!name) return;
+  void invoke<ConfigView>("create_profile", { name }).then(renderConfig, (error) =>
+    log(`create profile failed: ${String(error)}`),
+  );
+});
+
+deleteProfileButton.addEventListener("click", () => {
+  const name = profileSelect.value;
+  if (!name) return;
+  if (!window.confirm(`Delete profile "${name}"?`)) return;
+  void invoke<ConfigView>("delete_profile", { name }).then(renderConfig, (error) =>
+    log(`delete profile failed: ${String(error)}`),
+  );
+});
+
+applyProfileButton.addEventListener("click", () => {
+  const name = profileSelect.value;
+  if (!name) return;
+  void invoke<number>("apply_profile", { name }).then(
+    (painted) => log(`profile "${name}" applied · ${painted} key(s) painted`),
+    (error) => log(`apply failed: ${String(error)}`),
+  );
+});
+
 void listen<KeyPayload>("key", ({ payload }) => {
   if (payload.logical === null) return;
   const node = keyNodes.get(payload.logical);
@@ -352,3 +420,4 @@ void listen<string>("disconnected", ({ payload }) => {
 
 setConnected(false);
 void refreshDevices();
+void refreshConfig();
