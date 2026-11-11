@@ -3,6 +3,7 @@ members = [
     "crates/streamdock-core",
     "crates/streamdock-probe",
     "crates/streamdock-actions",
+    "crates/streamdock-widgets",
     "apps/streamdock-studio",
 ]
 resolver = "2"

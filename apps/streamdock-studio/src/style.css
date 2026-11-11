@@ -179,3 +179,11 @@ button:disabled {
   flex-direction: column-reverse;
   gap: 2px;
 }
+
+label.inline {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}

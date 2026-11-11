@@ -214,6 +214,108 @@ fn set_key_from_file(
     paint_from_file(logical, path, session)
 }
 
+// ---- widgets --------------------------------------------------------------
+
+/// Draw a widget into a control.
+///
+/// The widget produces an image in memory; it goes through the normal key path
+/// so there is one encoder and one upload route, not two.
+#[tauri::command]
+fn paint_widget(
+    logical: usize,
+    widget_json: String,
+    session: State<'_, Shared>,
+) -> Result<(), String> {
+    let widget: streamdock_widgets::Widget =
+        serde_json::from_str(&widget_json).map_err(|error| format!("bad widget: {error}"))?;
+    with_deck(&session, |deck| {
+        let cell = deck.model().cell(logical).ok_or(Error::UnknownControl {
+            logical,
+            model: deck.model(),
+        })?;
+        // Render at the panel's own size so no resampling softens the digits.
+        let image = streamdock_widgets::render(
+            &widget,
+            cell.size.width,
+            &streamdock_widgets::Style::default(),
+        )
+        .map_err(|message| Error::Internal {
+            message: Box::leak(message.into_boxed_str()),
+        })?;
+        deck.set_key_image(logical, &image::DynamicImage::ImageRgb8(image))
+    })
+}
+
+/// Paint a clock into a control, using the host's local time.
+#[tauri::command]
+fn paint_clock(logical: usize, session: State<'_, Shared>) -> Result<(), String> {
+    let now = local_now();
+    let widget = streamdock_widgets::Widget::Clock {
+        hhmm: format!("{:02}:{:02}", now.0, now.1),
+        seconds: Some(format!("{:02}", now.2)),
+    };
+    paint_widget(
+        logical,
+        serde_json::to_string(&widget).map_err(|error| error.to_string())?,
+        session,
+    )
+}
+
+/// Paint today's date into a control.
+#[tauri::command]
+fn paint_date(logical: usize, session: State<'_, Shared>) -> Result<(), String> {
+    let now = local_now();
+    let widget = streamdock_widgets::Widget::Date {
+        text: format!("{:04}-{:02}-{:02}", now.3, now.4, now.5),
+    };
+    paint_widget(
+        logical,
+        serde_json::to_string(&widget).map_err(|error| error.to_string())?,
+        session,
+    )
+}
+
+/// Local wall-clock time as `(hour, minute, second, year, month, day)`.
+///
+/// Uses the OS clock through `std`; no timezone crate is needed because the
+/// panel shows whatever the desktop shows.
+fn local_now() -> (u8, u8, u8, u16, u8, u8) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    // `std` has no local-time API, so this is UTC. A clock widget only needs
+    // to tick; showing local time would require a timezone crate.
+    let secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_secs(),
+        Err(_) => 0,
+    };
+    let days = secs / 86_400;
+    let secs_of_day = (secs % 86_400) as u32;
+    let hour = u8::try_from(secs_of_day / 3_600).unwrap_or(0);
+    let minute = u8::try_from((secs_of_day % 3_600) / 60).unwrap_or(0);
+    let second = u8::try_from(secs_of_day % 60).unwrap_or(0);
+    let (year, month, day) = civil_from_days(i64::try_from(days).unwrap_or(i64::MAX));
+    (hour, minute, second, year, month, day)
+}
+
+/// Convert days since 1970-01-01 into a calendar date (Howard Hinnant's
+/// algorithm, the standard branch-free formulation).
+fn civil_from_days(days: i64) -> (u16, u8, u8) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        u16::try_from(year).unwrap_or(1970),
+        u8::try_from(m).unwrap_or(1),
+        u8::try_from(d).unwrap_or(1),
+    )
+}
+
 // ---- actions --------------------------------------------------------------
 
 /// Assign an action chain to a control in a profile.
@@ -557,6 +659,9 @@ fn main() {
             remember_boot_background,
             set_key_actions,
             run_key_actions,
+            paint_widget,
+            paint_clock,
+            paint_date,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|error| {

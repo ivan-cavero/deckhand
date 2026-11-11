@@ -67,6 +67,11 @@ const newProfileButton = el<HTMLButtonElement>("newProfile");
 const deleteProfileButton = el<HTMLButtonElement>("deleteProfile");
 const applyProfileButton = el<HTMLButtonElement>("applyProfile");
 const configPathBox = el<HTMLSpanElement>("configPath");
+const widgetKeySelect = el<HTMLSelectElement>("widgetKey");
+const clockButton = el<HTMLButtonElement>("clock");
+const dateButton = el<HTMLButtonElement>("date");
+const textWidgetButton = el<HTMLButtonElement>("textWidget");
+const clockTick = el<HTMLInputElement>("clockTick");
 
 let connected = false;
 const keyNodes = new Map<number, HTMLDivElement>();
@@ -92,6 +97,9 @@ function setConnected(next: boolean): void {
   sleepButton.disabled = !next;
   shutdownButton.disabled = !next;
   applyProfileButton.disabled = !next;
+  clockButton.disabled = !next;
+  dateButton.disabled = !next;
+  textWidgetButton.disabled = !next;
   if (!next) {
     firmwareBox.textContent = "";
     for (const node of keyNodes.values()) {
@@ -105,6 +113,7 @@ function renderPanel(panel: PanelView): void {
   grid.replaceChildren();
   strip.replaceChildren();
   keyNodes.clear();
+  widgetKeySelect.replaceChildren();
 
   for (const cell of panel.cells) {
     const node = document.createElement("div");
@@ -125,6 +134,11 @@ function renderPanel(panel: PanelView): void {
 
     (cell.side ? strip : grid).append(node);
     keyNodes.set(cell.logical, node);
+
+    const option = document.createElement("option");
+    option.value = String(cell.logical);
+    option.textContent = `${cell.logical + 1} · id ${cell.outputId}`;
+    widgetKeySelect.append(option);
   }
 
   statusBox.textContent = `${panel.model} · ${panel.keyCount} controls`;
@@ -397,6 +411,55 @@ applyProfileButton.addEventListener("click", () => {
     (error) => log(`apply failed: ${String(error)}`),
   );
 });
+
+function widgetKey(): number | null {
+  const value = widgetKeySelect.value;
+  return value === "" ? null : Number(value);
+}
+
+clockButton.addEventListener("click", () => {
+  const logical = widgetKey();
+  if (logical === null) return;
+  void invoke("paint_clock", { logical }).then(
+    () => log(`clock painted on key ${logical + 1}`),
+    (error) => log(`clock failed: ${String(error)}`),
+  );
+});
+
+dateButton.addEventListener("click", () => {
+  const logical = widgetKey();
+  if (logical === null) return;
+  void invoke("paint_date", { logical }).then(
+    () => log(`date painted on key ${logical + 1}`),
+    (error) => log(`date failed: ${String(error)}`),
+  );
+});
+
+textWidgetButton.addEventListener("click", () => {
+  const logical = widgetKey();
+  if (logical === null) return;
+  const text = window.prompt("Text (use | to break lines, max 3)");
+  if (!text) return;
+  const widget = JSON.stringify({
+    kind: "text",
+    lines: text.split("|").slice(0, 3),
+  });
+  void invoke("paint_widget", { logical, widgetJson: widget }).then(
+    () => log(`text painted on key ${logical + 1}`),
+    (error) => log(`text failed: ${String(error)}`),
+  );
+});
+
+// The clock only changes if something repaints it: the panel has no notion of
+// time. Ten seconds keeps it close without hammering the USB.
+window.setInterval(() => {
+  if (!connected || !clockTick.checked) return;
+  const logical = widgetKey();
+  if (logical === null) return;
+  void invoke("paint_clock", { logical }).catch((error) =>
+    log(`clock tick failed: ${String(error)}`),
+  );
+}, 10_000);
 
 void listen<KeyPayload>("key", ({ payload }) => {
   const logical = payload.logical;

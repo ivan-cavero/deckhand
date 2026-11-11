@@ -3215,9 +3215,18 @@ dependencies = [
  "serde_json",
  "streamdock-actions",
  "streamdock-core",
+ "streamdock-widgets",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+]
+
+[[package]]
+name = "streamdock-widgets"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "serde",
 ]
 
 [[package]]
