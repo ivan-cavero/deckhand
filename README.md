@@ -50,6 +50,7 @@ cargo run -p streamdock-probe -- test        # paint every key, then watch input
 cargo run -p streamdock-probe -- one 3
 cargo run -p streamdock-probe -- brightness 60
 cargo run -p streamdock-probe -- raw         # hex-dump unknown input traffic
+cargo run -p streamdock-probe -- logo art.jpg   # boot logo: dry run, no device
 cargo run -p streamdock-probe -- bench       # open, session, key paint, shutdown
 ```
 
@@ -61,20 +62,27 @@ results on the 293SV3 (`8730DB78250F`):
 
 | Operation | Median |
 |---|---|
-| `open_first()` (enumerates) | 198 ms |
-| `open_known()` (path already known) | **1.2 ms** |
-| `begin_session(80)` (wake, brightness, hello, clear) | 2.9 ms |
-| Assign one key, already encoded | 2.6 ms |
-| Assign one key, encode + upload | 6.9 ms |
-| `shutdown()` (restore logo + sleep) | 1.4 ms |
+| `open_first()` (enumerates) | 144 ms |
+| `open_known()` (path already known) | **1.1 ms** |
+| `begin_session(80)` (wake, brightness, hello, clear) | 0.8 ms |
+| Assign one key, already encoded | 0.9 ms |
+| Assign one key, encode + upload | 1.2 ms |
+| `shutdown()` (restore logo + sleep) | 1.3 ms |
+
+`bench` discards one warm-up call per operation and leaves 30 ms of quiet
+between samples. Without that pacing it measures the driver's write queue
+rather than the operation: 5 uploads back to back made the *pre-encoded* key
+assignment look slower than the encode+upload that does strictly more work.
+The difference between the last two rows (~0.3 ms) is exactly the encoder
+cost, which is the check that the numbers are now meaningful.
 
 The open cost is **entirely enumeration**: the Windows backend opens every
 HID interface on the machine (~30 here) before applying the VID filter, and
-narrowing the filter does not help (180 ms vs 187 ms measured). The driver now
-builds one shared hidapi context instead of one per `open`, which halved
-`open_first` from 351 ms to ~198 ms. A caller that keeps the previous path
-reconnects in **1.2 ms** with `open_known`, so enumerate only once per
-process and reuse the path.
+narrowing the filter does not help (180 ms vs 187 ms measured). The driver
+keeps one shared hidapi context and refreshes it in place, so enumeration does
+not pay a second platform init. A caller that keeps the previous path reconnects
+in **1.1 ms** with `open_known`, so enumerate only once per process and reuse
+the path.
 
 `startup` measures the whole thing end to end, from process start to all 18
 keys lit. Release build; the debug build is not meaningful here, its encoder
@@ -82,14 +90,14 @@ is ~13x slower and made a previous estimate of the paint cost 3x too high.
 
 | Phase | First run | Later runs (cached path) |
 |---|---|---|
-| hidapi context init | 181 ms | 191 ms |
-| find + open the deck | 184 ms | **1.2 ms** |
-| session open (`begin_session`) | 0.9 ms | 0.8 ms |
-| paint 18 keys + one `STP` | 20 ms | 20 ms |
-| **until the deck shows everything** | **388 ms** | **214 ms** |
+| hidapi context init | 241 ms | 244 ms |
+| find + open the deck | 147 ms | **1.3 ms** |
+| session open (`begin_session`) | 0.7 ms | 0.8 ms |
+| paint 18 keys + one `STP` | 20 ms | 21 ms |
+| **until the deck shows everything** | **410 ms** | **275 ms** |
 
-So a warm start shows the whole deck in about **0.21 s**; a first launch takes
-about twice that because it must enumerate.
+So a warm start shows the whole deck in about **0.27 s**; a first launch takes
+about half again as long because it must enumerate.
 
 What each optimisation bought, measured on the device:
 
@@ -139,11 +147,16 @@ resampling dominates.
 | Encode 95x95 frame, native size | 256 µs |
 | Encode 80x80 side cell | 179 µs |
 | Encode 512x512 frame, resampled | 4.4 ms |
-| Encode all 18 cells | 4.9 ms |
+| Encode all 18 cells, serial | 4.0 ms |
+| Encode all 18 cells, `encode_many` (what `paint_panel` runs) | **1.4 ms** |
 | `Model::cell` lookup | 2.1 ns |
 
-The takeaway: a native-size key assignment costs **~0.3 ms of CPU**, so the
-6.9 ms client-measured `set_key_image` is USB round-trips, not computation.
+Both paths are measured on purpose: `paint_panel` uses `encode_many`, so a
+serial-only number would time a path no caller runs and hide a regression in
+the one that matters.
+
+The takeaway: a native-size key assignment costs **~0.3 ms of CPU**, so
+client-measured `set_key_image` is mostly USB round-trips, not computation.
 Large source images are the real cost and are worth pre-resizing at import.
 
 ## Key input
@@ -176,11 +189,22 @@ captured lines is a measurement artifact, not absence.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo test --workspace --all-features
 cargo doc --no-deps --workspace
+cargo bench --no-run
 ```
 
+The same set runs in CI (`.github/workflows/ci.yml`) on every push and pull
+request, plus a build at the declared MSRV (`rust-version` in `Cargo.toml`,
+currently 1.88 because `image` 0.25 requires it).
+
 Lints are configured once in `Cargo.toml` (`[workspace.lints]`) and
-`clippy.toml`; there is no `#![deny(warnings)]` in source.
+`clippy.toml`; there is no `#![deny(warnings)]` in source. `streamdock-core`
+additionally sets `#![forbid(unsafe_code)]` and `#![warn(missing_docs)]`.
+
+Every write path is unit-tested without hardware: `device.rs` drives the real
+`StreamDockDevice` over a mock `Transport`, so `set_key_jpeg`, `paint_panel`,
+`begin_session`, `shutdown` and `read_event` are asserted byte for byte.
 
 ## Known limits
 
@@ -189,5 +213,14 @@ Lints are configured once in `Cargo.toml` (`[workspace.lints]`) and
 * The three status cells paint but do not report presses: the firmware sends
   no press/release for them, and the vendor SDK documents them as
   display-only. See `docs/protocol.md`.
-* Boot-logo upload is captured but intentionally not wired up: a bad logo is
-  stored in the panel and has bricked sibling models.
+* **Boot-logo upload works**, through the splash slot: `LOG(len, 0x02)` + raw
+  1024-byte reports + one `STP`, with the body composed at 854x480 and rotated
+  to the stored 480x854 portrait buffer, up to 61 672 bytes. The `0x01` slot is
+  the sleep/screensaver image and does not change the boot background. There is
+  still no read-back and no in-device reset, so `probe logo` writes only with
+  `--confirm` + `--overwrite-boot-splash`; the factory splash is reproducible
+  byte-for-byte from `research/capture/firmware-splash-2-61568.jpg`. See
+  `docs/protocol.md#boot-logo-upload`.
+* `VER` is not answered on firmware `V3.HSV293S.02.009`: the firmware string
+  comes from the input-report path (`firmware_version`), and `query_firmware`
+  is a diagnostic that documents the empty result.

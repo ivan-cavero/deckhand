@@ -42,7 +42,7 @@ Required new capability, confirmed by the user:
 - **Action builder**: multi-step chains per key (launch, wait, hotkey, type text, media, URL).
 - **Hardware diagnostics**: USB state, firmware string, live key test, boot-logo upload, brightness and sleep.
 
-Constraints: Windows-only action execution; action dispatch currently fires on press with no long-press or repeat; boot-logo upload is reported as brick-prone on sibling models in the research notes, so it must stay behind an explicit, warned confirmation. English is the shipping language; the existing Rust error strings are Spanish and must be brought to one voice.
+Constraints: Windows-only action execution; action dispatch currently fires on press with no long-press or repeat; boot-logo upload is reported as brick-prone on sibling models in the research notes, so it must stay behind an explicit, warned confirmation. English is the shipping language; the existing Rust error strings are already in English and must stay that way.
 
 ## Brand Commitments
 

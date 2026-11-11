@@ -16,7 +16,7 @@ Every **output** report is 1025 bytes:
 | 0 | 1 | report id, always `0x00` |
 | 1..4 | 3 | `CRT` |
 | 4..6 | 2 | zero padding |
-| 6..1030 | 1024 | command word + payload, zero padded |
+| 6..1025 | 1019 | command word + payload, zero padded |
 
 Image chunks are different: they carry **no** `CRT` prefix. The JPEG bytes
 start at offset 1 and run to 1024, zero padded.
@@ -29,7 +29,7 @@ start at offset 1 and run to 1024, zero padded.
 | `HAN` | `48 41 4e` | sleep |
 | `STP` | `53 54 50` | commit the current frame |
 | `CONNECT` | `43 4f 4e 4e 45 43 54` | heartbeat, every **10.0 s** |
-| `VER` | `56 45 52` | ask for the firmware string |
+| `VER` | `56 45 52` | ask for the firmware string; sent by the vendor app, **no reply observed** on `02.009` |
 | `LIG` | `4c 49 47 00 00 <pct>` | brightness, `pct` 0..=100 |
 | `CLE` | `43 4c 45 00 00 00 <id>` | clear one key; `id = 0xFF` clears all |
 | `QUCMD` | `51 55 43 4d 44` + 5 params | generic command |
@@ -40,6 +40,10 @@ start at offset 1 and run to 1024, zero padded.
 `51 55 43 4d 44 11 11 00 11 00 11 00`. Its bytes did not change across
 brightness, rotation, or screen-off changes in the captures, so do not infer
 that it controls them.
+
+`CLE 00 00 44 43` (payload `CLE\0\0DC`) restores the factory logo rather than
+clearing a key by id. `StreamDockDevice::shutdown` sends that packet followed
+by `HAN`, which is what the vendor app does on a clean exit.
 
 ## Image upload
 
@@ -55,6 +59,15 @@ BAT(len, output_id)   -> ceil(len/1024) data reports -> STP
 * The commit is `STP`. `ULEND`, which other Stream Dock families (the AKP05)
   use as an upload sentinel, does not exist in this model's vendor SDK and was
   never observed in the captures, so it is not modelled.
+
+## Reading the firmware string
+
+`VER` is what the vendor app sends, but on firmware `V3.HSV293S.02.009` it
+produced **no** input report within 1.5 s, reproducibly. The string is readable
+through `IOCTL_HID_GET_INPUT_REPORT` (the same call the vendor app makes), which
+Windows answers with the buffered report: `V3.HSV293S.02.009` as plain ASCII.
+`StreamDockDevice::firmware_version` uses that path; `query_firmware` is kept as
+a diagnostic and documents the empty result rather than pretending otherwise.
 
 ## Heartbeat
 
@@ -106,11 +119,64 @@ actions; it only supports display functionality". Treat them as output-only.
 only written when `GetOverlappedResult` completes. The absence of `ACK` in
 `research/capture/*.jsonl` is a measurement artifact, not evidence of absence.
 
+## Boot-logo upload
+
+### Verified on hardware
+
+Two slots exist behind the `LOG` header, distinguished by the type byte at
+offset 12:
+
+| Type | Slot | What it does |
+|---|---|---|
+| `0x01` | [`LogoKind::Button`] | what the 293SV3's own "change logo" button writes; the **sleep / screensaver** image. A body sent here does not become the boot background. |
+| `0x02` | [`LogoKind::Splash`] | the **boot background**. This is the one that renders at power-on. |
+
+The type byte is the whole trick: the same 480x854 body that renders blank
+through `0x01` fills the screen through `0x02`. The vendor documentation said
+"byte 12 = `0x02` (logo type -- splash)" all along.
+
+The body travels over plain HID (`WriteFile`), not WinUSB: a capture with
+`hid.dll` and `winusb.dll` hooked recorded zero `WinUsb_WritePipe` events while
+an upload ran.
+
+### Working recipe
+
+```
+LOG(len, 0x02) -> raw 1024-byte data reports (no CRT) -> STP
+```
+
+1. Compose in the geometry the user sees: **854x480 landscape**.
+2. Rotate into the stored buffer: **480x854 portrait** (`rotate270`).
+3. Encode JPEG; the ceiling is **61 672 bytes**, the size of the firmware's own
+   splash. (23 070 was one vendor upload's weight, not a device limit.)
+4. Send the header, the body as raw 1024-byte reports, then exactly one `STP`.
+5. The `STP` also commits those bytes to the **visible framebuffer**, so clear
+   or repaint the keys immediately afterwards.
+
+Verified end to end with both the firmware's own splash (61 568-byte JPEG
+extracted from `research/firmware/V3.HSV293S_*.img`) and a generated test card:
+both fill the screen with correct orientation.
+
+### Restoring the factory splash
+
+The factory artwork is reproduced byte-for-byte in
+`research/capture/firmware-splash-2-61568.jpg` (480x854, the vendor's cat
+splash). Uploading it with type `0x02` restores the factory look:
+
+```
+probe logo research/capture/firmware-splash-2-61568.jpg --raw --confirm --overwrite-boot-splash
+```
+
+### Failure mode to expect
+
+An upload can leave
+`hid_write/WaitForSingleObject: (0x000003E5) Overlapped I/O operation is in
+progress`, after which the panel refuses every command and even reports no
+firmware string. A **physical USB replug** clears it; the descriptor, product
+string and firmware version all come back. No hardware damage was observed.
+
 ## Deliberately not implemented
 
-* **Boot-logo upload.** The sequence is captured (`LOG` header, then raw
-  chunks, then `STP`), but a bad logo is stored in the panel and has bricked
-  sibling models. `protocol::logo_header` builds the packet; nothing sends it.
 * **`QUCMD` parameters.** Only the one captured packet is reproduced.
 
 ## Where the evidence lives
