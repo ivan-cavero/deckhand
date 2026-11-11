@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Stream Dock Studio</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Stream Dock Studio</h1>
+        <div class="status" id="status">Not connected</div>
+      </header>
+
+      <section class="row">
+        <label for="device">Device</label>
+        <select id="device"></select>
+        <button id="refresh" type="button">Refresh</button>
+        <button id="connect" type="button">Connect</button>
+        <button id="disconnect" type="button" disabled>Disconnect</button>
+        <span class="firmware" id="firmware"></span>
+      </section>
+
+      <section class="row">
+        <label for="brightness">Brightness</label>
+        <input id="brightness" type="range" min="0" max="100" value="70" />
+        <output id="brightnessValue">70</output>
+        <button id="test" type="button" disabled>Paint test cards</button>
+        <button id="clear" type="button" disabled>Clear all</button>
+        <button id="wake" type="button" disabled>Wake</button>
+        <button id="sleep" type="button" disabled>Sleep</button>
+        <button id="shutdown" type="button" disabled>Restore logo &amp; sleep</button>
+      </section>
+
+      <section class="panel">
+        <div class="grid" id="grid"></div>
+        <div class="strip" id="strip"></div>
+      </section>
+
+      <section class="row">
+        <label for="background">Boot background</label>
+        <input id="background" type="text" placeholder="Choose an image..." readonly />
+        <button id="pickBackground" type="button">Choose...</button>
+        <button id="setBackground" type="button" disabled>Set background</button>
+      </section>
+
+      <section class="log" id="log"></section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
