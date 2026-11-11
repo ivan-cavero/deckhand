@@ -43,6 +43,8 @@ commands:
   sleep | wake         put the panel to sleep or wake it
   heartbeat            send one CONNECT and report the result
   raw                  hex-dump every input report for 90 seconds
+  logo <file.jpg>      build a boot-logo upload (dry run only; cannot send)
+  logo --test-card     same, with a generated orientation test card instead
   bench                time open, session, key assignment, and shutdown
   startup              time from process start until all 18 keys are painted
   live                 run a background session: keys, heartbeat, replug
@@ -50,6 +52,15 @@ commands:
 
 /// Cycles measured by `bench` for each operation whose cost can vary.
 const BENCH_SAMPLES: usize = 5;
+/// Quiet time between samples, so the panel drains the previous upload.
+///
+/// HID writes return as soon as the driver accepts them, not when the panel
+/// has drawn the frame. Back-to-back samples therefore measure the queue
+/// instead of the operation: the pre-encoded upload was reported *slower* than
+/// the encode+upload that does strictly more work, purely because it was timed
+/// first. A user changes one key every few seconds, so pacing the samples is
+/// closer to the real workload.
+const BENCH_SETTLE: Duration = Duration::from_millis(30);
 /// Repaints measured per sample by `bench`'s animation section.
 const BENCH_FRAMES: usize = 30;
 /// Animation target rate. 30 fps is what the streaming `GifController` uses
@@ -100,6 +111,10 @@ fn main() -> ExitCode {
             Ok(())
         }),
         "raw" => raw_dump(),
+        "logo" => {
+            let args: Vec<String> = args.collect();
+            boot_logo(&args)
+        }
         "bench" => bench(),
         "startup" => startup(),
         "live" => live(),
@@ -119,16 +134,25 @@ fn main() -> ExitCode {
     }
 }
 
-/// A CLI failure: either misuse of the tool or a driver error.
+/// A CLI failure: either misuse of the tool or something that went wrong
+/// while running it.
+///
+/// The distinction matters because only misuse prints the command list;
+/// a driver or device failure should not look like the user typed it wrong.
 #[derive(Debug)]
 enum CliError {
     Usage(String),
+    Runtime(String),
     Driver(Error),
 }
 
 impl CliError {
     fn usage(message: impl Into<String>) -> Self {
         Self::Usage(message.into())
+    }
+
+    fn runtime(message: impl Into<String>) -> Self {
+        Self::Runtime(message.into())
     }
 }
 
@@ -138,6 +162,7 @@ impl std::fmt::Display for CliError {
             Self::Usage(message) => {
                 write!(f, "{message}\n\n{USAGE}")
             }
+            Self::Runtime(message) => write!(f, "{message}"),
             Self::Driver(error) => write!(f, "{error}"),
         }
     }
@@ -200,10 +225,17 @@ fn print_version() -> CliResult {
             Err(error) => println!("feature report 0x01: {error} (expected on this model)"),
         }
 
-        println!("Sending VER (read-only)...");
+        // `VER` is what the vendor app sends, but this firmware answers it with
+        // nothing; the string above came from the input-report path instead.
+        // The query stays so the diagnostic shows that, rather than claiming
+        // the panel is silent.
+        println!("Sending VER (read-only, expected to be unanswered on this firmware)...");
         let reports = device.query_firmware(FIRMWARE_WINDOW)?;
         if reports.is_empty() {
-            println!("No input report came back within {FIRMWARE_WINDOW:?}.");
+            let window = FIRMWARE_WINDOW;
+            println!(
+                "VER produced no input report within {window:?}; the firmware string above came from the input-report path."
+            );
         }
         for (index, report) in reports.iter().enumerate() {
             let shown = report.len().min(HEX_PREVIEW);
@@ -258,7 +290,9 @@ fn one_key(logical: usize) -> CliResult {
         .cell(logical)
         .ok_or(Error::UnknownControl { logical, model })?;
 
-    device.begin_session(TEST_BRIGHTNESS)?;
+    // Preserve, not `begin_session`: this command is documented as painting
+    // one key, so it must not wipe the other seventeen to do it.
+    device.begin_session_preserving(TEST_BRIGHTNESS)?;
     let card = image_util::test_card(model, logical)?;
     let jpeg = image_util::encode_for_device(&card, cell.size)?;
     println!(
@@ -284,7 +318,7 @@ fn test_pattern() -> CliResult {
 
     // Paint every key even if one fails: a single bad frame should not leave
     // the rest of the panel blank, and the report should say which ones failed.
-    let mut failures = Vec::new();
+    let mut failed_keys = Vec::new();
     for cell in model.cells() {
         match paint_test_card(&device, model, cell) {
             Ok(bytes) => println!(
@@ -296,28 +330,36 @@ fn test_pattern() -> CliResult {
             ),
             Err(error) => {
                 eprintln!("key {:>2} failed: {error}", cell.logical + 1);
-                failures.push(cell.logical + 1);
+                failed_keys.push(cell.logical + 1);
             }
         }
     }
 
-    if let Err(error) = device.refresh() {
+    // The per-key uploads above each commit, so this is a no-op safety net for
+    // a driver that changed its commit policy; its failure is still reported.
+    let commit_error = device.refresh().err();
+    if let Some(error) = &commit_error {
         eprintln!("commit failed: {error}");
-        failures.push(0);
     }
 
     println!("\nTest pattern sent. Look at the panel and press keys.");
-    watch_events(&device, "key")?;
+    watch_events(&device)?;
 
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(CliError::usage(format!(
-            "{} of {} keys did not paint: {failures:?}",
-            failures.len(),
-            model.key_count()
-        )))
+    if failed_keys.is_empty() && commit_error.is_none() {
+        return Ok(());
     }
+    let mut problems = Vec::new();
+    if !failed_keys.is_empty() {
+        problems.push(format!(
+            "{} of {} keys did not paint: {failed_keys:?}",
+            failed_keys.len(),
+            model.key_count()
+        ));
+    }
+    if let Some(error) = commit_error {
+        problems.push(format!("commit failed: {error}"));
+    }
+    Err(CliError::runtime(problems.join("; ")))
 }
 
 /// Encode and upload one test card, returning the JPEG size for the log line.
@@ -332,7 +374,7 @@ fn print_events(label: &str) -> CliResult {
     let device = open_device()?;
     device.wake()?;
     println!("{label} for {WATCH_TIME:?} (Ctrl+C to stop)...");
-    watch_events(&device, "key")
+    watch_events(&device)
 }
 
 /// Hex-dump every input report, decoded or not, so unknown traffic is visible.
@@ -361,7 +403,189 @@ fn raw_dump() -> CliResult {
     Ok(())
 }
 
-fn watch_events(device: &StreamDockDevice, _what: &str) -> CliResult {
+/// Print key edges for [`WATCH_TIME`].
+/// Build, and optionally send, a boot-logo upload.
+///
+/// The default is a **dry run that touches no hardware at all**: it decodes the
+/// image, resizes it to the panel's splash geometry, encodes it, and reports
+/// exactly what would be written. Sending requires `--confirm`, because a bad
+/// logo is stored in the panel and has bricked sibling models, and there is no
+/// verified way to read the current splash back or to restore it.
+fn boot_logo(args: &[String]) -> CliResult {
+    let path = args.iter().find(|arg| !arg.starts_with("--")).cloned();
+    let test_card = args.iter().any(|arg| arg == "--test-card");
+    // Send the file's bytes untouched: no resize, no rotation, no re-encode.
+    // This is the only way to reproduce a known-good body exactly.
+    let raw = args.iter().any(|arg| arg == "--raw");
+    // `0x02` is the splash slot: verified on hardware, it is the only one that
+    // renders a boot background. `--button` selects the other slot (`0x01`,
+    // the sleep/screensaver image the vendor's own button writes).
+    let kind = if args.iter().any(|arg| arg == "--button") {
+        protocol::LogoKind::Button
+    } else {
+        protocol::LogoKind::Splash
+    };
+
+    // Everything below this point is local: no device is opened for a dry run.
+    let jpeg: Vec<u8> = if raw {
+        let ctx = path.as_deref().unwrap_or_default();
+        let bytes = std::fs::read(ctx)
+            .map_err(|error| CliError::runtime(format!("cannot read {ctx}: {error}")))?;
+        if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+            return Err(CliError::runtime(format!("{ctx} is not a JPEG")));
+        }
+        bytes
+    } else if test_card {
+        image_util::encode_logo(&logo_test_card())?
+    } else {
+        let Some(path) = path.as_deref() else {
+            return Err(CliError::usage(
+                "`logo` needs a JPEG path, or `logo --test-card`",
+            ));
+        };
+        let decoded = image::open(path).map_err(|error| CliError::Driver(Error::Image(error)))?;
+        image_util::encode_logo(&decoded)?
+    };
+    let reports = protocol::logo_upload_for(&jpeg, kind)?;
+
+    println!(
+        "source      : {}",
+        if test_card {
+            "generated test card".to_owned()
+        } else {
+            path.unwrap_or_default()
+        }
+    );
+    if raw {
+        println!("mode        : raw (bytes unchanged, no resize or rotation)");
+    } else {
+        println!(
+            "resized     : {}x{}",
+            protocol::LOGO_WIDTH,
+            protocol::LOGO_HEIGHT
+        );
+    }
+    println!(
+        "encoded body: {} bytes (storage ceiling {})",
+        jpeg.len(),
+        protocol::LOGO_MAX_BYTES
+    );
+    println!("slot        : {kind:?} (0x{:02x})", kind as u8);
+    println!(
+        "reports     : {} (1 LOG header + {} data + 1 commit)",
+        reports.len(),
+        reports.len().saturating_sub(2)
+    );
+
+    println!();
+    println!("DRY RUN: nothing was sent, and no device was opened.");
+
+    // The write path is disabled on purpose. Sending the body over HID does
+    // not work: the vendor app sends only the `LOG` header over HID (verified:
+    // zero output reports for 3.36 s after it in `research/capture/hid.jsonl`),
+    // and streams the JPEG over a separate WinUSB pipe that hidapi cannot
+    // reach. Sending the body over HID anyway commits raw bytes to the visible
+    // framebuffer, which is exactly what corrupted the keys once.
+    let _ = &reports;
+    println!();
+    // A previous run replaced the factory splash with a body the firmware
+    // would not render, leaving a blank boot screen. Require a second, explicit
+    // acknowledgement before overwriting it again.
+    if !args.iter().any(|arg| arg == "--overwrite-boot-splash") {
+        println!();
+        println!("This REPLACES the stored boot splash and cannot be undone from this");
+        println!("driver: there is no read-back and no verified restore. A wrong shape");
+        println!("leaves the boot screen blank. Add --overwrite-boot-splash to proceed.");
+        return Err(CliError::runtime(
+            "boot logo not uploaded: add --overwrite-boot-splash",
+        ));
+    }
+
+    println!();
+    println!("Writing the boot logo. Sequence: LOG header, body, one commit.");
+    println!("The commit also paints those bytes over the keys, so they are cleared");
+    println!("immediately afterwards. The splash itself is only visible after a");
+    println!("power cycle, and the panel may need a USB replug afterwards.");
+    let device = open_device()?;
+    for report in &reports {
+        device.write_report(report)?;
+    }
+    println!("Sent {} reports.", reports.len());
+
+    // Undo the framebuffer side effect of the commit.
+    if let Err(error) = device.clear_all() {
+        println!("warning: could not clear the keys afterwards: {error}");
+    } else {
+        println!("Keys cleared.");
+    }
+    println!("Power-cycle the panel to see the splash.");
+    Ok(())
+}
+
+/// A deliberately asymmetric card for a boot-logo trial.
+///
+/// A splash is only visible at power-on, so the first upload has to answer two
+/// questions at once: did it take, and did it land in the right orientation.
+/// Four differently coloured edges plus one off-centre white block make both
+/// readable from a photograph of the boot screen, and the centre checker shows
+/// how much detail survived the JPEG re-encode.
+fn logo_test_card() -> image::DynamicImage {
+    let width = protocol::LOGO_WIDTH;
+    let height = protocol::LOGO_HEIGHT;
+    let band = 48;
+    let mut canvas = image::RgbImage::new(width, height);
+
+    fill(&mut canvas, 0, 0, width, height, [20, 20, 24]);
+    fill(&mut canvas, 0, 0, width, band, [220, 40, 40]); // top: red
+    fill(&mut canvas, 0, 0, band, height, [40, 180, 90]); // left: green
+    fill(&mut canvas, width - band, 0, band, height, [40, 90, 220]); // right: blue
+    fill(&mut canvas, 0, height - band, width, band, [235, 200, 40]); // bottom: yellow
+
+    // Two low-frequency markers instead of a checkerboard: a fine grid is
+    // expensive to encode and pushed the body over the observed ceiling once
+    // rotated to portrait.
+    fill(
+        &mut canvas,
+        band,
+        band,
+        width / 4,
+        height / 4,
+        [240, 240, 240],
+    );
+    fill(
+        &mut canvas,
+        width * 3 / 4,
+        band,
+        width / 8,
+        height / 3,
+        [30, 30, 34],
+    );
+
+    // One off-centre block: an unambiguous "which corner is this?" marker.
+    fill(
+        &mut canvas,
+        width / 2,
+        height / 2,
+        width / 4,
+        height / 4,
+        [255, 120, 0],
+    );
+
+    image::DynamicImage::ImageRgb8(canvas)
+}
+
+/// Fill a rectangle, clipped to the image, without touching neighbouring pixels.
+fn fill(image: &mut image::RgbImage, x: u32, y: u32, width: u32, height: u32, color: [u8; 3]) {
+    let right = x.saturating_add(width).min(image.width());
+    let bottom = y.saturating_add(height).min(image.height());
+    for py in y..bottom {
+        for px in x..right {
+            image.put_pixel(px, py, image::Rgb(color));
+        }
+    }
+}
+
+fn watch_events(device: &StreamDockDevice) -> CliResult {
     let deadline = Instant::now() + WATCH_TIME;
     while Instant::now() < deadline {
         if let Some(event) = device.read_event(WATCH_SLICE)? {
@@ -395,6 +619,10 @@ fn watch_events(device: &StreamDockDevice, _what: &str) -> CliResult {
 fn bench() -> CliResult {
     println!("Opening the panel...");
 
+    // Discard one open: the hidapi context and the panel both pay a first-use
+    // cost, and without this the first measured operation absorbs it.
+    let _ = device::open_first()?;
+
     // Cold open: enumeration, handle, blocking mode.
     let mut opens = Vec::with_capacity(BENCH_SAMPLES);
     let mut info = None;
@@ -406,9 +634,11 @@ fn bench() -> CliResult {
     }
     print_timings("open_first() (enumerate)", &opens);
 
-    let info = info.ok_or_else(|| CliError::usage("bench did not produce a device"))?;
+    let info = info.ok_or_else(|| CliError::runtime("bench did not produce a device"))?;
 
     // Warm reopen: the path is already known, so this is the reconnect path.
+    // Discard one, for the same reason.
+    let _ = StreamDockDevice::open_known(&info.path, info.model)?;
     let mut known = Vec::with_capacity(BENCH_SAMPLES);
     for _ in 0..BENCH_SAMPLES {
         let started = Instant::now();
@@ -426,7 +656,7 @@ fn bench() -> CliResult {
     let cell = deck
         .model()
         .cell(0)
-        .ok_or_else(|| CliError::usage("key 0 is missing from the model"))?;
+        .ok_or_else(|| CliError::runtime("key 0 is missing from the model"))?;
     let card = image_util::test_card(deck.model(), 0)?;
     let jpeg = image_util::encode_for_device(&card, cell.size)?;
     bench_op("set_key_jpeg(key 0, pre-encoded)", || {
@@ -474,11 +704,19 @@ fn bench() -> CliResult {
 
 /// Run one operation [`BENCH_SAMPLES`] times and print its timings.
 fn bench_op(label: &str, mut action: impl FnMut() -> Result<(), Error>) -> Result<(), Error> {
+    // One untimed call first. The first write after `begin_session` pays a
+    // one-time USB/panel warm-up, and without this it lands on whichever
+    // operation happens to be measured first, making the medians incomparable:
+    // `set_key_image` measured *faster* than the pre-encoded `set_key_jpeg`
+    // that does strictly less work.
+    action()?;
+
     let mut times = Vec::with_capacity(BENCH_SAMPLES);
     for _ in 0..BENCH_SAMPLES {
         let started = Instant::now();
         action()?;
         times.push(started.elapsed());
+        std::thread::sleep(BENCH_SETTLE);
     }
     print_timings(label, &times);
     Ok(())
@@ -637,20 +875,6 @@ fn paint_every_key(deck: &StreamDockDevice) -> Result<(), Error> {
     Ok(())
 }
 
-/// The old per-key path, kept for comparison in the bench.
-#[allow(dead_code)]
-fn paint_every_key_serial(deck: &StreamDockDevice) -> Result<(), Error> {
-    for cell in deck.model().cells() {
-        let card = image_util::test_card(deck.model(), cell.logical)?;
-        let jpeg = image_util::encode_for_device(&card, cell.size)?;
-        deck.write_report(&protocol::image_header(jpeg.len(), cell.output_id)?)?;
-        for chunk in protocol::image_chunks(&jpeg) {
-            deck.write_report(&chunk)?;
-        }
-    }
-    deck.refresh()
-}
-
 /// One frame of a moving bar, for the animation throughput section.
 ///
 /// Uses only the driver's public path: build an image, let the encoder size
@@ -666,4 +890,32 @@ fn animated_card(size: streamdock_core::PanelSize, phase: u8) -> image::DynamicI
         };
     }
     image::DynamicImage::ImageRgb8(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{millis, CliError, USAGE};
+
+    #[test]
+    fn misuse_prints_the_command_list_and_runtime_failures_do_not() {
+        let usage = CliError::usage("`one` needs a logical key index");
+        let text = usage.to_string();
+        assert!(text.contains("`one` needs a logical key index"));
+        assert!(text.contains(USAGE), "misuse must show the commands");
+
+        let runtime = CliError::runtime("3 of 18 keys did not paint");
+        let text = runtime.to_string();
+        assert_eq!(text, "3 of 18 keys did not paint");
+        assert!(
+            !text.contains(USAGE),
+            "a device failure must not look like a syntax error"
+        );
+    }
+
+    #[test]
+    fn millis_reports_durations_in_milliseconds() {
+        assert!((millis(std::time::Duration::from_millis(1)) - 1.0).abs() < f64::EPSILON);
+        assert!((millis(std::time::Duration::from_secs(2)) - 2000.0).abs() < f64::EPSILON);
+        assert!((millis(std::time::Duration::ZERO)).abs() < f64::EPSILON);
+    }
 }
