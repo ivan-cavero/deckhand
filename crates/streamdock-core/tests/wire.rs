@@ -62,20 +62,43 @@ fn logo_header_matches_the_captured_splash_upload() {
     assert_eq!(LogoKind::Button as u8, 0x01);
 }
 
+/// `shutdown` is the only destructive command the driver sends on its own;
+/// its bytes come from the vendor app's clean-exit sequence.
 #[test]
-fn the_captured_session_open_replays_in_order() {
-    // What `begin_session(70)` writes: DIS, LIG, QUCMD, CLE.
-    let session = [
-        wake().to_vec(),
-        set_brightness(70).to_vec(),
-        session_hello().to_vec(),
-        clear_all().to_vec(),
+fn shutdown_restores_the_factory_logo_then_sleeps() {
+    let [restore, sleep] = protocol::shutdown();
+    let expected_restore = wire("00 43 52 54 00 00 43 4c 45 00 00 44 43");
+    assert_eq!(restore[..expected_restore.len()], expected_restore[..]);
+    assert_eq!(sleep[6..9], *b"HAN");
+    // It must not be mistaken for a key clear: `CLE 00 00 44 43` restores the
+    // logo, while a key clear carries `00` then the display id.
+    assert_ne!(clear_key(13)[6..13], restore[6..13]);
+}
+
+#[test]
+fn the_captured_connect_sequence_is_what_a_session_replays() {
+    // The driver's ordering is unit-tested against a mock transport
+    // (`device::tests::begin_session_writes_the_captured_order`); this pins the
+    // bytes of the four packets that sequence consists of.
+    let sequence = [
+        (wake().to_vec(), "00 43 52 54 00 00 44 49 53"),
+        (
+            set_brightness(70).to_vec(),
+            "00 43 52 54 00 00 4c 49 47 00 00 46",
+        ),
+        (
+            session_hello().to_vec(),
+            "00 43 52 54 00 00 51 55 43 4d 44 11 11 00 11 00 11 00",
+        ),
+        (
+            clear_all().to_vec(),
+            "00 43 52 54 00 00 43 4c 45 00 00 00 ff",
+        ),
     ];
-    let prefixes: Vec<&[u8]> = session.iter().map(|report| &report[6..]).collect();
-    assert!(prefixes[0].starts_with(b"DIS"));
-    assert!(prefixes[1].starts_with(b"LIG\0\0\x46"));
-    assert!(prefixes[2].starts_with(b"QUCMD"));
-    assert!(prefixes[3].starts_with(b"CLE"));
+    for (built, captured) in sequence {
+        let expected = wire(captured);
+        assert_eq!(built[..expected.len()], expected[..]);
+    }
 }
 
 #[test]

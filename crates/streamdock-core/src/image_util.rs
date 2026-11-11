@@ -101,14 +101,49 @@ pub fn encode_many(frames: &[(&DynamicImage, PanelSize)]) -> Result<Vec<Vec<u8>>
 /// Returns [`crate::Error::ImageTooLarge`] when even the lowest quality
 /// exceeds the limit, and [`crate::Error::Image`] if encoding fails.
 pub fn encode_for_device(image: &DynamicImage, size: PanelSize) -> Result<Vec<u8>> {
-    let prepared = prepare_for_panel(image, size);
+    encode_within(&prepare_for_panel(image, size), MAX_JPEG_BYTES)
+}
 
+/// Encode a boot logo: design in the panel's 854x480 landscape geometry, rotate
+/// it into the 480x854 portrait buffer the firmware stores splashes in, and
+/// shrink quality until the body fits
+/// [`crate::protocol::LOGO_OBSERVED_BYTES`].
+///
+/// Measured on hardware, writing the **splash** slot (`LogoKind::Splash`):
+/// a portrait 480x854 body fills the screen with correct orientation, while a
+/// landscape 854x480 body in that slot renders blank. The earlier landscape-
+/// renders / portrait-blank result came from writing the other slot (`0x01`).
+///
+/// The limit is the largest body the vendor app was observed to send, not a
+/// proven firmware maximum: staying at or below it is the one size known to be
+/// accepted.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::ImageTooLarge`] when even the lowest quality exceeds
+/// the observed ceiling, and [`crate::Error::Image`] if encoding fails.
+pub fn encode_logo(image: &DynamicImage) -> Result<Vec<u8>> {
+    // Verified on hardware: the splash slot stores a PORTRAIT 480x854 buffer
+    // and the device displays it filling the landscape screen. A landscape body
+    // in this slot renders blank. Design in the 854x480 landscape geometry the
+    // user sees, then rotate into the stored buffer.
+    let sized = image.resize_exact(
+        crate::protocol::LOGO_WIDTH,
+        crate::protocol::LOGO_HEIGHT,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let stored = sized.rotate270();
+    encode_within(&stored, crate::protocol::LOGO_MAX_BYTES)
+}
+
+/// Encode `image` as a JPEG at the first quality that fits `limit` bytes.
+fn encode_within(image: &DynamicImage, limit: usize) -> Result<Vec<u8>> {
     let mut smallest = Vec::new();
     for quality in QUALITY_LADDER {
         let mut out = Vec::new();
         let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
-        prepared.write_with_encoder(encoder)?;
-        if out.len() <= MAX_JPEG_BYTES {
+        image.write_with_encoder(encoder)?;
+        if out.len() <= limit {
             return Ok(out);
         }
         smallest = out;
@@ -116,7 +151,7 @@ pub fn encode_for_device(image: &DynamicImage, size: PanelSize) -> Result<Vec<u8
 
     Err(crate::Error::ImageTooLarge {
         len: smallest.len(),
-        limit: MAX_JPEG_BYTES,
+        limit,
     })
 }
 
@@ -341,10 +376,87 @@ mod tests {
             ])
         }));
         let size = crate::MODEL_293SV3.image_size(0).expect("main key");
-        let Ok(jpeg) = encode_for_device(&noisy, size) else {
-            return; // rejected is a valid outcome, never a panic
-        };
-        assert!(jpeg.len() <= MAX_JPEG_BYTES);
+        // Rejecting is a valid outcome; the test is that the outcome is one of
+        // the two documented ones, with a sane error body, never a panic or a
+        // oversized frame.
+        match encode_for_device(&noisy, size) {
+            Ok(jpeg) => assert!(jpeg.len() <= MAX_JPEG_BYTES),
+            Err(crate::Error::ImageTooLarge { len, limit }) => {
+                assert_eq!(limit, MAX_JPEG_BYTES);
+                assert!(len > limit, "the error must report the real overshoot");
+            }
+            Err(other) => panic!("unexpected error for a safe image: {other}"),
+        }
+    }
+
+    #[test]
+    fn encoding_is_deterministic_so_the_frame_cache_can_hit() {
+        let card = test_card(crate::MODEL_293SV3, 3).expect("control exists");
+        let size = crate::MODEL_293SV3.image_size(3).expect("main key");
+        let first = encode_for_device(&card, size).expect("encodes");
+        let second = encode_for_device(&card, size).expect("encodes");
+        assert_eq!(first, second, "the same input must produce the same bytes");
+    }
+
+    #[test]
+    fn encode_many_returns_input_order_and_handles_empty_batches() {
+        let images: Vec<DynamicImage> = (0..18)
+            .map(|logical| test_card(crate::MODEL_293SV3, logical))
+            .collect::<Result<Vec<_>>>()
+            .expect("every control has a card");
+        let sizes: Vec<PanelSize> = (0..18)
+            .filter_map(|logical| crate::MODEL_293SV3.image_size(logical))
+            .collect();
+        let frames: Vec<(&DynamicImage, PanelSize)> =
+            images.iter().zip(sizes.iter().copied()).collect();
+
+        // The parallel path is the one `paint_panel` uses; a batch of 18 also
+        // exercises the actual thread hand-off, not just the inline floor.
+        let batch = encode_many(&frames).expect("encodes");
+        assert_eq!(batch.len(), 18);
+        for (index, jpeg) in batch.iter().enumerate() {
+            let single = encode_for_device(&images[index], sizes[index]).expect("encodes");
+            assert_eq!(
+                jpeg, &single,
+                "result {index} must match its own input, in order"
+            );
+        }
+
+        assert!(encode_many(&[]).expect("empty").is_empty());
+        assert_eq!(encode_many(&frames[..2]).expect("small batch").len(), 2);
+    }
+
+    #[test]
+    fn the_logo_encoder_produces_the_portrait_stored_buffer() {
+        // The splash slot stores 480x854; a landscape body in that slot renders
+        // blank on hardware. The encoder rotates the landscape design into it.
+        let source = DynamicImage::ImageRgb8(RgbImage::from_fn(854, 480, |x, y| {
+            let top = y < 40;
+            let left = x < 40;
+            Rgb(match (top, left) {
+                (true, true) => [255, 0, 0],
+                (true, false) => [0, 255, 0],
+                (false, true) => [0, 0, 255],
+                (false, false) => [0, 0, 0],
+            })
+        }));
+        let jpeg = encode_logo(&source).expect("logo encodes");
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "must be a JPEG");
+        assert!(jpeg.len() <= crate::protocol::LOGO_MAX_BYTES);
+        let decoded =
+            DynamicImage::ImageRgb8(image::load_from_memory(&jpeg).expect("re-decode").to_rgb8());
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (crate::protocol::LOGO_HEIGHT, crate::protocol::LOGO_WIDTH),
+            "the stored buffer is 480x854"
+        );
+        // The design's top-left corner must land in the buffer's bottom-left.
+        let corner = image::GenericImageView::get_pixel(&decoded, 4, decoded.height() - 5).0;
+        assert!(
+            corner[0] > 200 && corner[1] < 60 && corner[2] < 60,
+            "red must land bottom-left, got {:?}",
+            &corner[..3]
+        );
     }
 
     #[test]

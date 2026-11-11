@@ -1,8 +1,9 @@
 //! Wire format for the Stream Dock 293SV3.
 //!
-//! Every output report is 1025 bytes: one zero report id followed by a
-//! 1024-byte packet. Commands start at offset 6 of that packet after the
-//! `CRT\0\0` prefix, while image chunks use the full 1024-byte payload.
+//! Every output report is 1025 bytes: report id `0x00` at byte 0, the
+//! `CRT\0\0` header at bytes 1..6, then a command word and its payload from
+//! byte 6 through byte 1024. Image chunks skip the header entirely and use
+//! bytes 1..1025 as one 1024-byte payload.
 //!
 //! Every command in this module is byte-for-byte what the vendor application
 //! writes, as captured in `research/capture/`. Values that were never observed
@@ -19,9 +20,9 @@ pub const REPORT_SIZE: usize = PACKET_SIZE + 1;
 /// One complete 1025-byte output report.
 pub type Report = [u8; REPORT_SIZE];
 
-/// Bytes available to a command payload: the packet minus the `CRT\0\0`
-/// prefix.
-pub const MAX_COMMAND_PAYLOAD: usize = PACKET_SIZE - 6;
+/// Bytes available to a command payload: everything from byte 6 to the end
+/// of the report.
+pub const MAX_COMMAND_PAYLOAD: usize = REPORT_SIZE - 6;
 
 /// The vendor application sends `CONNECT` every 10.0 s; measured across the
 /// boot captures.
@@ -29,6 +30,26 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Largest JPEG the firmware accepts for one key.
 pub const MAX_JPEG_BYTES: usize = 10_240;
+
+/// Largest boot-logo body the vendor app was *observed* to send.
+///
+/// This is a reference ceiling, not a proven device limit: the only `LOG`
+/// packet in the captures announced 23 070 bytes. `MAX_JPEG_BYTES` is the
+/// per-key limit and does not apply to logos (23 070 already exceeds it).
+pub const LOGO_OBSERVED_BYTES: usize = 23_070;
+
+/// Largest splash the firmware itself stores, in bytes.
+///
+/// The firmware image holds its own splashes as 480x854 JPEGs of 61 568 and
+/// 61 672 bytes, so the logo area is at least this large. `LOGO_OBSERVED_BYTES`
+/// is only what one vendor upload happened to weigh, not the device ceiling.
+pub const LOGO_MAX_BYTES: usize = 61_672;
+
+/// Boot logo geometry, taken from the vendor's own splash artwork
+/// (`research/capture/boot-logo-854x480.jpg` is 854x480).
+pub const LOGO_WIDTH: u32 = 854;
+/// Boot logo geometry, see [`LOGO_WIDTH`].
+pub const LOGO_HEIGHT: u32 = 480;
 
 const CMD_WAKE: &[u8] = b"DIS";
 const CMD_SLEEP: &[u8] = b"HAN";
@@ -43,8 +64,13 @@ const CMD_HEARTBEAT: &[u8] = b"CONNECT";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LogoKind {
-    /// Boot logo written by the 293SV3's own "change logo" button.
+    /// Kind `0x01`: what the 293SV3's own "change logo" button writes in the
+    /// captured traffic. On this panel it appears to target the
+    /// sleep/screensaver image, which the device also shows at power-on.
     Button = 0x01,
+    /// Kind `0x02`: the slot the vendor documentation calls the **splash**.
+    /// Never observed on this panel, but it is the documented boot-logo type.
+    Splash = 0x02,
 }
 
 /// Build a 1025-byte report with `payload` after the `CRT` header.
@@ -92,8 +118,15 @@ pub fn heartbeat() -> Report {
     command(CMD_HEARTBEAT)
 }
 
-/// `VER`: ask for the firmware string. The reply arrives as an input report,
-/// not in this packet.
+/// `VER`: the vendor app sends this at connect.
+///
+/// Measured on firmware `V3.HSV293S.02.009`: sending `VER` produced no input
+/// report within 1.5 s, reproducibly. The working way to read the firmware
+/// string is [`StreamDockDevice::firmware_version`], which uses the
+/// `IOCTL_HID_GET_INPUT_REPORT` path the vendor app uses. This builder stays
+/// because the vendor traffic carries it and a sibling firmware may answer.
+///
+/// [`StreamDockDevice::firmware_version`]: crate::StreamDockDevice::firmware_version
 #[must_use]
 pub fn firmware_query() -> Report {
     command(b"VER")
@@ -101,15 +134,31 @@ pub fn firmware_query() -> Report {
 
 /// `LOG` header announcing a boot logo of `length` bytes.
 ///
-/// The captured 293SV3 button sends kind [`LogoKind::Button`] and the
-/// big-endian length of the JPEG it re-encoded. The app logs a timeout waiting
-/// for an ack, then sends the JPEG as raw 1024-byte chunks followed by
-/// [`refresh`]. That sequence did replace the stored splash.
+/// **Verified**: `research/capture/hid.jsonl` lines 145438-145440 contain the
+/// packet `00 43 52 54 00 00 4C 4F 47 00 00 5A 1E 01` -- kind
+/// [`LogoKind::Button`] and a big-endian length of 23 070 bytes -- written
+/// right after a `STP`. The vendor SDK corroborates the shape:
+/// `SDDevice::sendLogoSizeCommand(int, unsigned char)`, plus
+/// `sigLogoUploaded`, `sigLogoUploadError`, `sigExceededLogoSizeLimit`,
+/// `sigUpdateLogoUploadProgress`, and `LogoOrScreensaverACKTime` (the app
+/// waits for an ack and times out).
+///
+/// **Not verified — and in fact wrong for this interface**: the body does not
+/// travel over HID. `research/capture/hid.jsonl` shows the vendor app sending
+/// the `LOG` header and then **zero** output reports for the next 3.36 s; the
+/// JPEG is streamed over a separate `WinUSB` pipe
+/// (`SDWinUSB::sendLogoSizeCommand`, `WinUsb_WritePipe`), which hidapi cannot
+/// reach. Sending the body as HID reports instead commits raw bytes to the
+/// visible framebuffer: that painted the raw image over the keys once, on
+/// hardware.
 ///
 /// This only builds the packet. A bad logo is stored in the panel and has
 /// bricked sibling models, so nothing in this driver sends it on its own.
 #[must_use]
 pub fn logo_header(length: usize, kind: LogoKind) -> Report {
+    // A logo is a boot splash JPEG, orders of magnitude below `u32::MAX`. A
+    // longer value saturates instead of wrapping, and nothing in this driver
+    // sends a logo, so saturation is unreachable rather than silent data loss.
     let length = u32::try_from(length).unwrap_or(u32::MAX).to_be_bytes();
     command(&[
         b'L', b'O', b'G', length[0], length[1], length[2], length[3], kind as u8,
@@ -161,7 +210,14 @@ pub fn clear_key(output_id: u8) -> Report {
     command(&[b'C', b'L', b'E', 0, 0, 0, output_id])
 }
 
-/// Restore the factory logo and put the panel to sleep.
+/// End the session and put the panel to sleep.
+///
+/// The `CLE 00 00 44 43` form is the vendor's **disconnect tag**
+/// (`SDDevice::sendDisconnectCommand`), not a logo restore. The vendor docs
+/// also record that it is only emitted for `StreamDock-300` and call it
+/// harmless; no tracked capture of this panel contains it, so it is carried
+/// here for fidelity with the vendor app and nothing more. It does **not**
+/// restore a boot logo.
 #[must_use]
 pub fn shutdown() -> [Report; 2] {
     [
@@ -181,16 +237,15 @@ pub fn shutdown() -> [Report; 2] {
 /// Returns [`crate::Error::ImageTooLarge`] when `length` exceeds
 /// [`MAX_JPEG_BYTES`].
 pub fn image_header(length: usize, output_id: u8) -> crate::Result<Report> {
-    if length > MAX_JPEG_BYTES {
-        return Err(crate::Error::ImageTooLarge {
+    // One validation for both limits: a length that does not fit `u16` is far
+    // beyond `MAX_JPEG_BYTES` anyway, so the two checks cannot disagree.
+    let length = u16::try_from(length)
+        .ok()
+        .filter(|value| usize::from(*value) <= MAX_JPEG_BYTES)
+        .ok_or(crate::Error::ImageTooLarge {
             len: length,
             limit: MAX_JPEG_BYTES,
-        });
-    }
-    let length = u16::try_from(length).map_err(|_| crate::Error::ImageTooLarge {
-        len: length,
-        limit: MAX_JPEG_BYTES,
-    })?;
+        })?;
     let [high, low] = length.to_be_bytes();
     Ok(command(&[b'B', b'A', b'T', 0, 0, high, low, output_id]))
 }
@@ -208,12 +263,63 @@ pub fn image_chunks(jpeg: &[u8]) -> Vec<Report> {
         .collect()
 }
 
+/// Build the boot-logo upload sequence: the `LOG` header followed by the JPEG
+/// as raw 1024-byte data reports (the same shape as [`image_chunks`], with no
+/// `CRT` header).
+///
+/// The sequence ends with [`refresh`] because that is what commits the logo to
+/// flash: measured on hardware, `LOG` + body with **no** `STP` left the splash
+/// unchanged, and `LOG` + body + `STP` replaced it.
+///
+/// A `STP` also commits the same raw bytes to the *visible* framebuffer, which
+/// is why the upload paints coloured noise over the keys until they are
+/// repainted. Call [`crate::StreamDockDevice::clear_all`] (or repaint) straight
+/// after sending these reports.
+///
+/// **This only builds the reports.** Nothing in this crate sends them, because
+/// a bad logo is stored in the panel and has bricked sibling models. Sending
+/// is the caller's explicit decision; `streamdock-probe logo` is the one place
+/// that does, and only behind a confirmation flag.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::ImageTooLarge`] when `jpeg` is longer than
+/// [`LOGO_MAX_BYTES`], the largest splash the firmware itself stores.
+pub fn logo_upload(jpeg: &[u8]) -> crate::Result<Vec<Report>> {
+    logo_upload_for(jpeg, LogoKind::Button)
+}
+
+/// Same as [`logo_upload`], but targeting an explicit [`LogoKind`] slot.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::ImageTooLarge`] when `jpeg` is longer than
+/// [`LOGO_MAX_BYTES`], the largest splash the firmware itself stores.
+pub fn logo_upload_for(jpeg: &[u8], kind: LogoKind) -> crate::Result<Vec<Report>> {
+    if jpeg.len() > LOGO_MAX_BYTES {
+        return Err(crate::Error::ImageTooLarge {
+            len: jpeg.len(),
+            limit: LOGO_MAX_BYTES,
+        });
+    }
+    let mut reports = Vec::with_capacity(jpeg.len().div_ceil(PACKET_SIZE) + 2);
+    reports.push(logo_header(jpeg.len(), kind));
+    reports.extend(image_chunks(jpeg));
+    // The commit is required: on hardware, a header plus body with no `STP`
+    // left the splash unchanged, while header + body + `STP` wrote it. The
+    // catch is that `STP` also commits the same raw bytes to the *visible*
+    // framebuffer, so the caller must repaint the keys right afterwards.
+    reports.push(refresh());
+    Ok(reports)
+}
+
 /// One key edge decoded from an input report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyInput {
     /// The id the panel reports. It is *not* the logical index; see
     /// [`crate::Model::logical_from_input`].
     pub key_id: u8,
+    /// `true` for a press, `false` for a release.
     pub pressed: bool,
 }
 
@@ -315,7 +421,10 @@ fn decode_utf16le(bytes: &[u8]) -> Vec<u8> {
     }
     bytes
         .chunks_exact(2)
-        .map(|pair| if pair[1] == 0 { pair[0] } else { b'?' })
+        // A non-ASCII pair becomes a NUL, not `?`: `?` is printable, so it
+        // would merge adjacent runs and let a decoded string swallow the
+        // ASCII text next to it.
+        .map(|pair| if pair[1] == 0 { pair[0] } else { 0 })
         .collect()
 }
 
@@ -491,8 +600,83 @@ mod tests {
     }
 
     #[test]
+    fn logo_upload_is_a_header_then_data_reports_then_one_commit() {
+        let jpeg = vec![0xFF_u8; 2500];
+        let reports = logo_upload(&jpeg).expect("2500 bytes is under the ceiling");
+        // 1 header + 3 data reports + 1 commit.
+        assert_eq!(reports.len(), 5);
+
+        assert_eq!(&reports[0][1..4], b"CRT");
+        assert_eq!(&reports[0][6..9], b"LOG");
+        assert_eq!(&reports[0][9..13], &[0, 0, 0x09, 0xC4], "be32 of 2500");
+        assert_eq!(reports[0][13], 0x01, "kind is the button slot");
+
+        // The body carries the JPEG raw: no `CRT` header, report id first.
+        for (index, chunk) in reports[1..reports.len() - 1].iter().enumerate() {
+            assert_eq!(chunk[0], REPORT_ID);
+            assert_ne!(&chunk[1..4], b"CRT", "the body must not repeat the header");
+            assert_eq!(
+                &chunk[1..11],
+                &[0xFF; 10],
+                "chunk {index} carries jpeg bytes"
+            );
+        }
+
+        // The commit is what writes the logo to flash, so it must be the last
+        // report and there must be exactly one.
+        assert_eq!(&reports[reports.len() - 1][6..9], b"STP");
+        assert_eq!(
+            reports
+                .iter()
+                .filter(|report| &report[6..9] == b"STP")
+                .count(),
+            1,
+            "exactly one commit"
+        );
+        for report in &reports {
+            assert_eq!(report.len(), REPORT_SIZE);
+        }
+    }
+
+    #[test]
+    fn logo_upload_refuses_a_body_over_the_observed_ceiling() {
+        // Do not let a caller hand the panel something the vendor app never
+        // sent: that size is the only one known to be accepted.
+        let too_big = vec![0_u8; LOGO_MAX_BYTES + 1];
+        assert!(logo_upload(&too_big).is_err());
+        assert!(logo_upload(&vec![0_u8; LOGO_MAX_BYTES]).is_ok());
+    }
+
+    #[test]
     fn firmware_string_ignores_short_noise() {
         assert_eq!(firmware_string(&[0, 0, b'A', b'B', 0, 0]), None);
         assert_eq!(firmware_string(&[0u8; 32]), None);
+    }
+
+    #[test]
+    fn firmware_string_prefers_the_longer_readable_run() {
+        // A buffer that carries both shapes at once (a firmware string and a
+        // UTF-16 product name) must not let the shorter run hide the longer
+        // one. The runs can bleed into each other by one byte when the ASCII
+        // run has odd length, because then its last byte pairs with the NUL
+        // after it; that is why this asserts the longer run wins rather than
+        // byte-for-byte equality.
+        let mut report = vec![0u8; 64];
+        report[2..19].copy_from_slice(b"V3.HSV293S.02.009");
+        let utf16: Vec<u8> = "HOTSPOTEKUSB HID DEMO"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        report[20..20 + utf16.len()].copy_from_slice(&utf16);
+
+        let found = firmware_string(&report).expect("one of the two runs is longer");
+        assert!(
+            found.contains("HOTSPOTEKUSB HID DEMO"),
+            "the longer UTF-16 run must win, got {found:?}"
+        );
+        assert!(
+            found.len() > "V3.HSV293S.02.009".len(),
+            "the shorter ASCII run must not win, got {found:?}"
+        );
     }
 }

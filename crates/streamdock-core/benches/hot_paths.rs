@@ -3,9 +3,9 @@
 //! (`cargo run -p streamdock-probe -- bench`), because benchmark counts are
 //! not comparable against a physical device.
 //!
-//! `Lanczos3` is the expensive part of [`prepare_for_panel`], so the sources
-//! here bracket the realistic cases: a still photo at its native size, and a
-//! large image that actually needs to be resampled down.
+//! `Lanczos3` is the expensive part of `image_util::prepare_for_panel`, so the
+//! sources here bracket the realistic cases: a still photo at its native size,
+//! and a large image that actually needs to be resampled down.
 
 use std::hint::black_box;
 
@@ -13,7 +13,7 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use image::{DynamicImage, Rgb, RgbImage};
 use streamdock_core::{image_util, Model, PanelSize, MODEL_293SV3};
 
-/// Channels in 0..=255 by construction: the modulo keeps the cast honest.
+/// Channel value in 0..=255 by construction: the modulo keeps the cast honest.
 fn pixel(value: u32) -> u8 {
     u8::try_from(value % 256).unwrap_or(0)
 }
@@ -65,13 +65,18 @@ fn bench_frame_encoding(c: &mut Criterion) {
 }
 
 /// The whole-panel frame: 15 main keys and 3 status cells.
+///
+/// Serial and parallel are measured side by side because `paint_panel` uses
+/// the parallel path (`encode_many`), so a serial-only bench would time a path
+/// no caller runs and hide a regression in the one that matters.
 fn bench_panel_frame(c: &mut Criterion) {
     let mut group = c.benchmark_group("encode_full_panel");
-    group.bench_function("18 keys, native sizes", |b| {
-        let frames: Vec<(DynamicImage, PanelSize)> = MODEL_293SV3
-            .cells()
-            .map(|cell| (gradients(cell.size.width), cell.size))
-            .collect();
+    let frames: Vec<(DynamicImage, PanelSize)> = MODEL_293SV3
+        .cells()
+        .map(|cell| (gradients(cell.size.width), cell.size))
+        .collect();
+
+    group.bench_function("18 keys, native sizes, serial", |b| {
         b.iter(|| {
             frames
                 .iter()
@@ -79,6 +84,14 @@ fn bench_panel_frame(c: &mut Criterion) {
                 .collect::<Result<Vec<_>, _>>()
         });
     });
+
+    // The production path: `paint_panel` hands the batch to `encode_many`.
+    let borrowed: Vec<(&DynamicImage, PanelSize)> =
+        frames.iter().map(|(frame, size)| (frame, *size)).collect();
+    group.bench_function("18 keys, native sizes, parallel (paint_panel)", |b| {
+        b.iter(|| image_util::encode_many(black_box(&borrowed)));
+    });
+
     group.finish();
 }
 
