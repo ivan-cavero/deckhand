@@ -6,9 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-streamdock-core = { path = "../streamdock-core", features = ["serde"] }
+streamdock-core = { path = "../streamdock-core" }
 # The bench paints its own frames; the driver takes `DynamicImage` values.
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image.workspace = true
 
 [lints]
 workspace = true

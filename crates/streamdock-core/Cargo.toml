@@ -11,15 +11,14 @@ description = "Driver for Mirabox / HotSpot Stream Dock 293SV3 HID panels"
 serde = ["dep:serde"]
 
 [dependencies]
-hidapi = "2"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-serde = { version = "1", features = ["derive"], optional = true }
-thiserror = "2"
+hidapi.workspace = true
+# JPEG only: the driver encodes frames, it never decodes PNG or anything else.
+image.workspace = true
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
 
-# Only `cargo bench` needs criterion; the default features pull in plotting
-# and a thread pool this crate has no use for.
 [dev-dependencies]
-criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+criterion.workspace = true
 
 [[bench]]
 name = "hot_paths"
