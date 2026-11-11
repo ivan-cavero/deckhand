@@ -37,15 +37,14 @@ const CMD_HEARTBEAT: &[u8] = b"CONNECT";
 
 /// Which logo slot a `LOG` header targets.
 ///
-/// `Button` (0x01) is the value the official 293SV3 app sends. `Splash` (0x02)
-/// only appears in the vendor library for other models in the family.
+/// The 293SV3's own change-logo button writes kind `0x01`; that is the only
+/// kind observed in the captures. A second `0x02` slot exists in the vendor
+/// binary's strings for sibling models, so it is not modelled here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LogoKind {
     /// Boot logo written by the 293SV3's own "change logo" button.
     Button = 0x01,
-    /// Splash slot used by sibling models.
-    Splash = 0x02,
 }
 
 /// Build a 1025-byte report with `payload` after the `CRT` header.
@@ -98,14 +97,6 @@ pub fn heartbeat() -> Report {
 #[must_use]
 pub fn firmware_query() -> Report {
     command(b"VER")
-}
-
-/// `ULEND`: end-of-image marker used by some firmware after a burst of chunks.
-///
-/// The 293SV3 was never observed sending this; [`refresh`] is what commits.
-#[must_use]
-pub fn upload_end() -> Report {
-    command(b"ULEND")
 }
 
 /// `LOG` header announcing a boot logo of `length` bytes.
@@ -349,7 +340,6 @@ mod tests {
             refresh(),
             heartbeat(),
             firmware_query(),
-            upload_end(),
             logo_header(23070, LogoKind::Button),
             qucmd([1, 2, 3, 4, 5]),
             session_hello(),
@@ -370,10 +360,10 @@ mod tests {
 
     #[test]
     fn logo_header_carries_be32_length_and_kind() {
-        let report = logo_header(0x0102_0304, LogoKind::Splash);
+        let report = logo_header(0x0102_0304, LogoKind::Button);
         assert_eq!(&report[6..9], b"LOG");
         assert_eq!(&report[9..13], &[0x01, 0x02, 0x03, 0x04]);
-        assert_eq!(report[13], 0x02);
+        assert_eq!(report[13], 0x01);
     }
 
     #[test]
@@ -401,12 +391,6 @@ mod tests {
         let report = qucmd([1, 2, 3, 4, 5]);
         assert_eq!(&report[6..11], b"QUCMD");
         assert_eq!(&report[11..16], &[1, 2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn upload_end_is_five_byte_word() {
-        let report = upload_end();
-        assert_eq!(&report[6..11], b"ULEND");
     }
 
     #[test]

@@ -16,5 +16,14 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
 
+# Only `cargo bench` needs criterion; the default features pull in plotting
+# and a thread pool this crate has no use for.
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "hot_paths"
+harness = false
+
 [lints]
 workspace = true

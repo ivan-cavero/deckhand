@@ -36,13 +36,15 @@ pub mod device;
 pub mod image_util;
 pub mod model;
 pub mod protocol;
+pub mod session;
 
-pub use device::{DeviceInfo, InputEvent, StreamDockDevice};
+pub use device::{DeviceInfo, InputEvent, KeyTracker, StreamDockDevice};
 pub use model::{Cell, Model, PanelSize, Position, MODEL_293SV3};
 pub use protocol::{
     KeyInput, LogoKind, Report, HEARTBEAT_INTERVAL, MAX_JPEG_BYTES, PACKET_SIZE, REPORT_ID,
     REPORT_SIZE,
 };
+pub use session::{ConnectionState, DeckEvent, DeckSession};
 
 /// Errors returned by the driver.
 ///
@@ -74,10 +76,6 @@ pub enum Error {
     #[error("image error: {0}")]
     Image(#[from] image::ImageError),
 
-    /// Reading or writing to the device failed at the OS level.
-    #[error("i/o error: {0}")]
-    Io(#[from] std::io::Error),
-
     /// A HID write accepted fewer bytes than were offered.
     #[error("short hid write: wrote {written} of {expected} bytes")]
     ShortWrite { written: usize, expected: usize },
@@ -85,6 +83,30 @@ pub enum Error {
     /// A device path could not be turned into a C string.
     #[error("hid path contains a nul byte: {0}")]
     InvalidPath(#[from] std::ffi::NulError),
+
+    /// The process-wide hidapi context mutex was poisoned by a panic.
+    #[error("the shared hidapi context is poisoned; restart the process")]
+    HidContextPoisoned,
+
+    /// A parallel encoder thread panicked, so the batch cannot be completed.
+    #[error("an encoder thread panicked while encoding a batch")]
+    EncodePanicked,
+
+    /// A session was asked to write while the panel is unreachable.
+    #[error("the panel is disconnected; the session is trying to reopen it")]
+    Disconnected,
+
+    /// A mutex was poisoned by a panic in another thread.
+    #[error("a session lock was poisoned; restart the process")]
+    LockPoisoned,
+
+    /// The session worker panicked; its thread is gone.
+    #[error("the session worker panicked")]
+    WorkerPanicked,
+
+    /// The operating system refused to start the session worker thread.
+    #[error("could not start the session worker: {message}")]
+    WorkerSpawn { message: String },
 }
 
 /// Convenience alias for results from this crate.

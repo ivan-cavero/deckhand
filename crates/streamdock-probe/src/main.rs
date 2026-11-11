@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use streamdock_core::session::{ConnectionState, DeckEvent, DeckSession};
 use streamdock_core::{
     device, image_util, protocol, Cell, DeviceInfo, Error, Model, StreamDockDevice,
 };
@@ -23,6 +24,10 @@ const FIRMWARE_WINDOW: Duration = Duration::from_millis(1500);
 const TEST_BRIGHTNESS: u8 = 80;
 /// Bytes of a report shown in hex dumps.
 const HEX_PREVIEW: usize = 64;
+/// A hold at least this long is flagged as a long press in the live output.
+/// The firmware sends no repeat, so this threshold is the only signal a UI
+/// has for "the user is holding this key".
+const LONG_PRESS_MS: u128 = 500;
 
 const USAGE: &str = "\
 usage: streamdock-probe <command>
@@ -38,7 +43,22 @@ commands:
   sleep | wake         put the panel to sleep or wake it
   heartbeat            send one CONNECT and report the result
   raw                  hex-dump every input report for 90 seconds
+  bench                time open, session, key assignment, and shutdown
+  startup              time from process start until all 18 keys are painted
+  live                 run a background session: keys, heartbeat, replug
 ";
+
+/// Cycles measured by `bench` for each operation whose cost can vary.
+const BENCH_SAMPLES: usize = 5;
+/// Repaints measured per sample by `bench`'s animation section.
+const BENCH_FRAMES: usize = 30;
+/// Animation target rate. 30 fps is what the streaming `GifController` uses
+/// as its floor, and what this panel held for 15 s with room to spare.
+const BENCH_FPS: u64 = 30;
+/// File name `startup` uses to remember the last known path, so a later run
+/// can skip enumeration the way the real app should. Created under the
+/// system temp directory.
+const STARTUP_CACHE_NAME: &str = "streamdock-path-cache.txt";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -80,6 +100,9 @@ fn main() -> ExitCode {
             Ok(())
         }),
         "raw" => raw_dump(),
+        "bench" => bench(),
+        "startup" => startup(),
+        "live" => live(),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -155,7 +178,7 @@ fn print_interface(info: &DeviceInfo) {
 fn list_devices() -> CliResult {
     let interfaces = device::enumerate_all()?;
     if interfaces.is_empty() {
-        println!("No supported Stream Dock found (VID 6603, PID 1014/1005).");
+        println!("No supported Stream Dock found (VID 6603, PID 1014).");
         return Ok(());
     }
     for info in &interfaces {
@@ -235,8 +258,7 @@ fn one_key(logical: usize) -> CliResult {
         .cell(logical)
         .ok_or(Error::UnknownControl { logical, model })?;
 
-    device.wake()?;
-    device.set_brightness(TEST_BRIGHTNESS)?;
+    device.begin_session(TEST_BRIGHTNESS)?;
     let card = image_util::test_card(model, logical)?;
     let jpeg = image_util::encode_for_device(&card, cell.size)?;
     println!(
@@ -255,9 +277,10 @@ fn test_pattern() -> CliResult {
     let device = open_device()?;
     let model: Model = device.model();
 
-    device.wake()?;
-    device.set_brightness(TEST_BRIGHTNESS)?;
-    device.clear_all()?;
+    // Full connect sequence, not just wake: a panel that booted into its demo
+    // loop routes key presses to the OS-claimed keyboard interface and looks
+    // silent on the vendor one until it gets `QUCMD`.
+    device.begin_session(TEST_BRIGHTNESS)?;
 
     // Paint every key even if one fails: a single bad frame should not leave
     // the rest of the panel blank, and the report should say which ones failed.
@@ -342,12 +365,305 @@ fn watch_events(device: &StreamDockDevice, _what: &str) -> CliResult {
     let deadline = Instant::now() + WATCH_TIME;
     while Instant::now() < deadline {
         if let Some(event) = device.read_event(WATCH_SLICE)? {
+            let phase = if event.pressed { "down" } else { "up  " };
+            let detail = event.held.map_or_else(String::new, |held| {
+                let ms = held.as_millis();
+                format!(
+                    "  held {ms:>5} ms{}",
+                    if ms >= LONG_PRESS_MS {
+                        "  (long press)"
+                    } else {
+                        ""
+                    }
+                )
+            });
             println!(
-                "key_id={:>2} logical={:?} row/col={:?} pressed={}",
-                event.key_id, event.logical, event.position, event.pressed
+                "{phase} key_id={:>2} logical={:?} row/col={:?}{detail}",
+                event.key_id, event.logical, event.position
             );
             io::stdout().flush().ok();
         }
     }
     Ok(())
+}
+
+/// Measure the operations a user waits on, against the real panel.
+///
+/// Timings come from this machine, so treat them as a regression baseline,
+/// not an absolute spec. The coding benchmarks (`cargo bench`) are the
+/// repeatable half.
+fn bench() -> CliResult {
+    println!("Opening the panel...");
+
+    // Cold open: enumeration, handle, blocking mode.
+    let mut opens = Vec::with_capacity(BENCH_SAMPLES);
+    let mut info = None;
+    for _ in 0..BENCH_SAMPLES {
+        let started = Instant::now();
+        let opened = device::open_first()?;
+        opens.push(started.elapsed());
+        info = Some(opened.info().clone());
+    }
+    print_timings("open_first() (enumerate)", &opens);
+
+    let info = info.ok_or_else(|| CliError::usage("bench did not produce a device"))?;
+
+    // Warm reopen: the path is already known, so this is the reconnect path.
+    let mut known = Vec::with_capacity(BENCH_SAMPLES);
+    for _ in 0..BENCH_SAMPLES {
+        let started = Instant::now();
+        let _ = StreamDockDevice::open_known(&info.path, info.model)?;
+        known.push(started.elapsed());
+    }
+    print_timings("open_known() (no enumeration)", &known);
+
+    let deck = StreamDockDevice::open(&info)?;
+
+    // Session open: wake, brightness, hello, clear.
+    bench_op("begin_session(80)", || deck.begin_session(TEST_BRIGHTNESS))?;
+
+    // Key assignment, the "change one key in seconds" promise.
+    let cell = deck
+        .model()
+        .cell(0)
+        .ok_or_else(|| CliError::usage("key 0 is missing from the model"))?;
+    let card = image_util::test_card(deck.model(), 0)?;
+    let jpeg = image_util::encode_for_device(&card, cell.size)?;
+    bench_op("set_key_jpeg(key 0, pre-encoded)", || {
+        deck.set_key_jpeg(0, &jpeg)
+    })?;
+    bench_op("set_key_image(key 0, encode + upload)", || {
+        deck.set_key_image(0, &card)
+    })?;
+
+    // Animation throughput at the target rate, through the raw upload path
+    // the UI will use once a frame is already encoded. Every frame is a new
+    // image so the encoder cost is not hidden by a cache.
+    let frames = BENCH_FRAMES;
+    let interval = Duration::from_millis(1000 / BENCH_FPS);
+    let started = Instant::now();
+    for frame in 0..frames {
+        let phase = u8::try_from(frame % 8).unwrap_or(0);
+        let encoded = image_util::encode_for_device(&animated_card(cell.size, phase), cell.size)?;
+        deck.write_report(&protocol::image_header(encoded.len(), cell.output_id)?)?;
+        for chunk in protocol::image_chunks(&encoded) {
+            deck.write_report(&chunk)?;
+        }
+        deck.write_report(&protocol::refresh())?;
+        let expected = interval * u32::try_from(frame + 1).unwrap_or(u32::MAX);
+        if let Some(left) = expected.checked_sub(started.elapsed()) {
+            std::thread::sleep(left);
+        }
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "animated repaint : {frames} frames in {elapsed:?} = {:.1} fps (target {BENCH_FPS})",
+        f64::from(u32::try_from(frames).unwrap_or(u32::MAX)) / elapsed.as_secs_f64()
+    );
+
+    // Shutdown: restore the vendor logo and sleep.
+    let mut shutdowns = Vec::with_capacity(BENCH_SAMPLES);
+    for _ in 0..BENCH_SAMPLES {
+        let started = Instant::now();
+        deck.shutdown()?;
+        shutdowns.push(started.elapsed());
+    }
+    print_timings("shutdown()", &shutdowns);
+    Ok(())
+}
+
+/// Run one operation [`BENCH_SAMPLES`] times and print its timings.
+fn bench_op(label: &str, mut action: impl FnMut() -> Result<(), Error>) -> Result<(), Error> {
+    let mut times = Vec::with_capacity(BENCH_SAMPLES);
+    for _ in 0..BENCH_SAMPLES {
+        let started = Instant::now();
+        action()?;
+        times.push(started.elapsed());
+    }
+    print_timings(label, &times);
+    Ok(())
+}
+
+/// Print min / median / max for a sample set, in milliseconds.
+fn print_timings(label: &str, times: &[Duration]) {
+    let mut sorted: Vec<Duration> = times.to_vec();
+    sorted.sort_unstable();
+    let (Some(first), Some(last)) = (sorted.first(), sorted.last()) else {
+        return;
+    };
+    let median = sorted[sorted.len() / 2];
+    println!(
+        "{label:<32} min {:>6.2} ms  median {:>6.2} ms  max {:>6.2} ms",
+        millis(*first),
+        millis(median),
+        millis(*last)
+    );
+}
+
+fn millis(time: Duration) -> f64 {
+    time.as_secs_f64() * 1000.0
+}
+
+/// Run a background session for [`WATCH_TIME`]: print key edges as they
+/// arrive, and report unplug/replug.
+///
+/// This is the only command that exercises the reader thread and heartbeat;
+/// try unplugging the panel while it runs.
+fn live() -> CliResult {
+    let mut session = DeckSession::open_first()?;
+    println!("Session running for {WATCH_TIME:?}. Press keys, and try unplugging the panel.");
+    let started = Instant::now();
+    let mut keys = 0_usize;
+
+    while started.elapsed() < WATCH_TIME {
+        match session.events().recv_timeout(WATCH_SLICE) {
+            Ok(DeckEvent::Key(event)) => {
+                keys += 1;
+                let phase = if event.pressed { "down" } else { "up  " };
+                let detail = event.held.map_or_else(String::new, |held| {
+                    format!("  held {:>5} ms", held.as_millis())
+                });
+                println!(
+                    "[{:>6.2}s] {phase} key_id={:>2} logical={:?} row/col={:?}{detail}",
+                    started.elapsed().as_secs_f64(),
+                    event.key_id,
+                    event.logical,
+                    event.position,
+                );
+            }
+            Ok(DeckEvent::Disconnected(error)) => {
+                println!(
+                    "[{:>6.2}s] panel lost: {error}",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            Ok(DeckEvent::Reconnected) => {
+                println!(
+                    "[{:>6.2}s] panel back; state={:?}, repaint needed",
+                    started.elapsed().as_secs_f64(),
+                    session.state()?
+                );
+            }
+            Ok(_) => {
+                println!("[unexpected event]");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("session worker stopped unexpectedly");
+                break;
+            }
+        }
+    }
+
+    let final_state = if session.state()? == ConnectionState::Connected {
+        "connected"
+    } else {
+        "lost"
+    };
+    println!("\n{keys} key edges, final state {final_state}.");
+    session.stop()?;
+    Ok(())
+}
+
+/// Time from process start until every key is painted, reported in phases.
+///
+/// This is the number the user actually feels: launch the app, and the whole
+/// deck shows up. Two paths are measured, because they differ by 200 ms:
+/// the first run must enumerate, later runs reuse the cached path.
+fn startup() -> CliResult {
+    // `main` starts this before anything else touches hidapi.
+    let process_started = Instant::now();
+
+    // The real app's rule: try the remembered path first, enumerate only
+    // when that handle no longer opens (replugged, moved port, first run).
+    let cache = std::env::temp_dir().join(STARTUP_CACHE_NAME);
+    let cached_path = std::fs::read_to_string(&cache).ok();
+
+    // Split the cached open into "spin up hidapi" and "open the handle", so
+    // the report shows whether the unavoidable init is the remaining cost.
+    let init_started = Instant::now();
+    streamdock_core::device::warm_up()?;
+    let init = init_started.elapsed();
+
+    let find_started = Instant::now();
+    let cached_open = cached_path
+        .as_deref()
+        .and_then(|path| StreamDockDevice::open_known(path, streamdock_core::MODEL_293SV3).ok());
+    let used_cache = cached_open.is_some();
+    let (deck, path) = if let Some(deck) = cached_open {
+        let path = deck.info().path.clone();
+        (deck, path)
+    } else {
+        let info = device::first_vendor_interface()?;
+        let path = info.path.clone();
+        (StreamDockDevice::open(&info)?, path)
+    };
+    let find = find_started.elapsed();
+
+    let session_started = Instant::now();
+    deck.begin_session(TEST_BRIGHTNESS)?;
+    let session = session_started.elapsed();
+
+    let paint_started = Instant::now();
+    paint_every_key(&deck)?;
+    let paint = paint_started.elapsed();
+
+    let _ = std::fs::write(&cache, &path);
+
+    let total = process_started.elapsed();
+    println!(
+        "path source      : {}",
+        if used_cache { "cache" } else { "enumeration" }
+    );
+    println!("hidapi init      : {:>6.2} ms", millis(init));
+    println!("found + opened   : {:>6.2} ms", millis(find));
+    println!("session open     : {:>6.2} ms", millis(session));
+    println!("painted 18 keys  : {:>6.2} ms", millis(paint));
+    println!("------------------------------");
+    println!("until the deck shows everything: {:>6.2} ms", millis(total));
+    Ok(())
+}
+
+/// Paint every control with its test card through the batched path, which
+/// encodes in parallel and commits once.
+fn paint_every_key(deck: &StreamDockDevice) -> Result<(), Error> {
+    let cards: Vec<_> = deck
+        .model()
+        .cells()
+        .map(|cell| image_util::test_card(deck.model(), cell.logical))
+        .collect::<Result<Vec<_>, _>>()?;
+    let frames: Vec<Option<&image::DynamicImage>> = cards.iter().map(Some).collect();
+    deck.paint_panel(&frames)?;
+    Ok(())
+}
+
+/// The old per-key path, kept for comparison in the bench.
+#[allow(dead_code)]
+fn paint_every_key_serial(deck: &StreamDockDevice) -> Result<(), Error> {
+    for cell in deck.model().cells() {
+        let card = image_util::test_card(deck.model(), cell.logical)?;
+        let jpeg = image_util::encode_for_device(&card, cell.size)?;
+        deck.write_report(&protocol::image_header(jpeg.len(), cell.output_id)?)?;
+        for chunk in protocol::image_chunks(&jpeg) {
+            deck.write_report(&chunk)?;
+        }
+    }
+    deck.refresh()
+}
+
+/// One frame of a moving bar, for the animation throughput section.
+///
+/// Uses only the driver's public path: build an image, let the encoder size
+/// it for the panel, then upload it like any other assignment.
+fn animated_card(size: streamdock_core::PanelSize, phase: u8) -> image::DynamicImage {
+    let mut frame = image::RgbImage::new(size.width, size.height);
+    for (x, y, pixel) in frame.enumerate_pixels_mut() {
+        let bright = (x + y + u32::from(phase) * 4) % 64 < 32;
+        *pixel = if bright {
+            image::Rgb([255, 180, 40])
+        } else {
+            image::Rgb([16, 18, 28])
+        };
+    }
+    image::DynamicImage::ImageRgb8(frame)
 }

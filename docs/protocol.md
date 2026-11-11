@@ -52,8 +52,9 @@ BAT(len, output_id)   -> ceil(len/1024) data reports -> STP
   maps source `(x, y)` to `(y, 94 - x)` for a 95 px panel.
 * The hardware limit is 10 240 bytes per frame. The largest frame the vendor
   app ever sent for one key was **6269 bytes**, needing 7 data reports.
-* `ULEND` exists in the vendor library but was **never** observed on this
-  model. `STP` is what commits.
+* The commit is `STP`. `ULEND`, which other Stream Dock families (the AKP05)
+  use as an upload sentinel, does not exist in this model's vendor SDK and was
+  never observed in the captures, so it is not modelled.
 
 ## Heartbeat
 
@@ -63,22 +64,47 @@ BAT(len, output_id)   -> ceil(len/1024) data reports -> STP
 
 Key edges arrive as an `ACK`-prefixed input report:
 
+Every key edge is one **512-byte** input report:
+
 | Offset | Meaning |
 |---|---|
-| 0..3 | `ACK` (a leading `0x00` report id may precede it) |
+| 0..3 | `ACK` |
+| 5..7 | `OK` |
 | 9 | key id |
-| 10 | `1` = pressed, `0` = released |
+| 10 | `1` = finger down, `0` = finger up |
 
-The reported id is **not** the logical index. Both edges are reported.
+The reported id is **not** the logical index. This layout is identical to the
+vendor SDK's reader (`readcontroller.cpp` checks `ACK`/`OK` and reads
+`response[9]`/`response[10]`).
 
-**Verified on hardware:** all 15 main keys report the expected ids and map to
-the expected logical cells (top-left `13`, top-right `1`, bottom-left `15`,
-bottom-right `3`).
+**Verified on hardware** (`research/notes/input-2026-11-11.md`, firmware
+`V3.HSV293S.02.009`): ids 2, 3, 7, 8, 10, 11, 12, 13 and 14 arrived with both
+edges and mapped to the expected logical cells (top-left `13`, top-right `1`,
+bottom-left `15`, bottom-right `3`).
+
+Behaviour the driver must account for:
+
+* **No repeat while held.** A key held for 7.34 s produced exactly one press
+  and one release. Long-press and auto-repeat have to be computed host-side
+  from the press timestamp.
+* **Press/release normally alternate.** Over 220 measured edges the stream was
+  balanced. One single orphaned press (key 11, no release before a second
+  press) was seen once and is **unexplained**; it is not a general firmware
+  trait. Windows duplicates every input report to each open handle (verified
+  with two concurrent readers: 108 of 108 edges matched), so extra handles --
+  including the vendor app running at the same time -- do not split the
+  stream. The driver still tracks held keys defensively, because a repeated
+  press must restart the hold timer rather than produce a nonsensical
+  duration.
 
 **Unverified:** pressing the three status cells produced no input report in
-testing. They paint correctly via `BAT`, but there is no confirmed evidence
-that the firmware reports their presses at all. Treat them as output-only
-until a capture proves otherwise.
+testing, and the vendor SDK comments that they have "no press or release
+actions; it only supports display functionality". Treat them as output-only.
+
+**Why the vendor captures contain no input:** the capture hooks sample the
+`ReadFile` buffer on entry, but these HID reads are overlapped and the data is
+only written when `GetOverlappedResult` completes. The absence of `ACK` in
+`research/capture/*.jsonl` is a measurement artifact, not evidence of absence.
 
 ## Deliberately not implemented
 

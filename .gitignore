@@ -16,3 +16,8 @@ probe-read.txt
 research/vendor/
 research/firmware/
 research/strings/
+
+# The vendor app capture hooks sampled the ReadFile buffer on entry, but
+# these reads are overlapped, so the buffer was empty. 14 MB of traffic with
+# zero key reports; the working evidence is research/notes/ instead.
+research/capture/keypress.jsonl

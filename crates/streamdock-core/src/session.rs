@@ -1,0 +1,315 @@
+//! A background session: key events and the heartbeat, away from the caller's
+//! thread.
+//!
+//! [`StreamDockDevice`] is a synchronous handle: reads block, and a panel that
+//! receives no `CONNECT` for long enough goes to sleep. A UI cannot do either
+//! on its own thread, so this module owns two handles to the same device:
+//!
+//! * a **reader** handle that blocks on input reports, and
+//! * a **writer** handle that the caller reaches through
+//!   [`DeckSession::with_device`].
+//!
+//! [`StreamDockDevice`] is `Send` but not `Sync` (the HID backend keeps
+//! non-atomic state), so the writer lives behind a mutex and the reader is
+//! owned outright by the worker thread.
+//!
+//! The worker also watches the connection. A failed read or a failed heartbeat
+//! marks the session lost and starts reopening with [`StreamDockDevice::open_known`]
+//! (~1 ms, reusing the path) and only falls back to enumeration when that fails.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::device::{self, DeviceInfo, InputEvent, StreamDockDevice};
+use crate::protocol::HEARTBEAT_INTERVAL;
+use crate::{Error, Result};
+
+/// Longest single blocking read the worker issues before checking the stop
+/// flag and the heartbeat timer. Also bounds how long [`DeckSession::stop`]
+/// can take to join the worker.
+const READ_SLICE: Duration = Duration::from_millis(250);
+/// Pause between reconnect attempts while the panel is gone.
+const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+/// Brightness the session handshake sets, matching the captured connect
+/// sequence (`LIG 46`, i.e. 70 percent).
+pub const HANDSHAKE_BRIGHTNESS: u8 = 70;
+
+/// Whether the panel is currently reachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// A handle is open and the heartbeat is being sent.
+    Connected,
+    /// The panel was lost; the worker is retrying.
+    Lost,
+}
+
+/// What the background thread reports to the caller.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DeckEvent {
+    /// A key went down or up, with its position resolved.
+    Key(InputEvent),
+    /// The panel came back after being lost. Whatever was on it is gone:
+    /// unplugging cuts power, so the app must repaint.
+    Reconnected,
+    /// The panel went away, with the failure that revealed it.
+    Disconnected(Error),
+}
+
+/// A running session over one panel.
+///
+/// Dropping the session stops the worker but does **not** sleep the panel;
+/// call [`StreamDockDevice::shutdown`] through [`DeckSession::with_device`]
+/// first if that is what you want.
+#[derive(Debug)]
+pub struct DeckSession {
+    writer: Arc<Mutex<Option<StreamDockDevice>>>,
+    state: Arc<Mutex<ConnectionState>>,
+    events: Receiver<DeckEvent>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl DeckSession {
+    /// Open the first supported panel and start the session.
+    ///
+    /// This enumerates once; later opens reuse the path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] when no panel is attached, or an error from
+    /// opening the handles or spawning the worker.
+    pub fn open_first() -> Result<Self> {
+        let info = device::first_vendor_interface()?;
+        Self::open(&info)
+    }
+
+    /// Start a session over an already discovered panel.
+    ///
+    /// Sends the session handshake before reading, because a panel that booted
+    /// into its demo loop routes key presses to its **keyboard** interface
+    /// instead of the vendor one. That interface is claimed by the OS, so the
+    /// presses are lost and the vendor interface looks silent. `DIS`, `LIG`
+    /// and the captured `QUCMD` are what the official app sends at connect and
+    /// what takes the firmware out of that state.
+    ///
+    /// # Errors
+    ///
+    /// Fails if either handle cannot be opened, the handshake cannot be written,
+    /// or the worker cannot start.
+    pub fn open(info: &DeviceInfo) -> Result<Self> {
+        let writer = StreamDockDevice::open(info)?;
+        writer.begin_session_preserving(crate::session::HANDSHAKE_BRIGHTNESS)?;
+        let reader = StreamDockDevice::open_reader(info)?;
+
+        let writer = Arc::new(Mutex::new(Some(writer)));
+        let state = Arc::new(Mutex::new(ConnectionState::Connected));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, events) = std::sync::mpsc::channel();
+
+        let worker = {
+            let writer = Arc::clone(&writer);
+            let state = Arc::clone(&state);
+            let stop = Arc::clone(&stop);
+            let info = info.clone();
+            thread::Builder::new()
+                .name("streamdock-session".into())
+                .spawn(move || run(reader, &info, &writer, &state, &sender, &stop))
+                .map_err(|error| Error::WorkerSpawn {
+                    message: error.to_string(),
+                })?
+        };
+
+        Ok(Self {
+            writer,
+            state,
+            events,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    /// Run `action` with the write handle.
+    ///
+    /// The write handle is the panel's only writing channel; holds are short
+    /// (a key paint is milliseconds). Returns [`Error::Disconnected`] while
+    /// the panel is lost.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the driver error, or [`Error::Disconnected`] when the panel
+    /// is currently unreachable.
+    pub fn with_device<T>(&self, action: impl FnOnce(&StreamDockDevice) -> Result<T>) -> Result<T> {
+        let guard = lock(&self.writer)?;
+        let device = guard.as_ref().ok_or(Error::Disconnected)?;
+        action(device)
+    }
+
+    /// Events from the panel: key edges and connection changes.
+    ///
+    /// The channel closes when the session stops.
+    #[must_use]
+    pub fn events(&self) -> &Receiver<DeckEvent> {
+        &self.events
+    }
+
+    /// Current connection state, without waiting for an event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::LockPoisoned`] if the state lock was poisoned.
+    pub fn state(&self) -> Result<ConnectionState> {
+        Ok(*lock(&self.state)?)
+    }
+
+    /// Stop the worker and wait for it to finish.
+    ///
+    /// Idempotent. The panel is left as it is; the caller decides whether to
+    /// sleep it or leave the last frame on screen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::WorkerPanicked`] if the worker had panicked.
+    pub fn stop(&mut self) -> Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        let Some(worker) = self.worker.take() else {
+            return Ok(());
+        };
+        worker.join().map_err(|_| Error::WorkerPanicked)
+    }
+}
+
+impl Drop for DeckSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            // Best effort: a panicking worker has already reported itself.
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The worker loop: read events, keep the panel awake, recover from loss.
+fn run(
+    mut reader: StreamDockDevice,
+    info: &DeviceInfo,
+    writer: &Mutex<Option<StreamDockDevice>>,
+    state: &Mutex<ConnectionState>,
+    events: &Sender<DeckEvent>,
+    stop: &AtomicBool,
+) {
+    let mut last_heartbeat = Instant::now();
+
+    while !stop.load(Ordering::Relaxed) {
+        match reader.read_event(READ_SLICE) {
+            Ok(Some(event)) => {
+                if events.send(DeckEvent::Key(event)).is_err() {
+                    return; // The receiver is gone; nobody wants events.
+                }
+            }
+            // `read_event` returns `None` both on a timeout and on a report it
+            // does not model. The reader uses `read_raw` so the two stay
+            // distinct; see `read_worker_event`.
+            Ok(None) => {}
+            Err(error) => {
+                if !recover(&mut reader, info, writer, state, events, stop, error) {
+                    return;
+                }
+                last_heartbeat = Instant::now();
+                continue;
+            }
+        }
+
+        if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
+            let ok = match lock(writer) {
+                Ok(guard) => guard
+                    .as_ref()
+                    .is_some_and(|device| device.heartbeat().is_ok()),
+                Err(error) => {
+                    let _ = events.send(DeckEvent::Disconnected(error));
+                    return;
+                }
+            };
+            if !ok
+                && !recover(
+                    &mut reader,
+                    info,
+                    writer,
+                    state,
+                    events,
+                    stop,
+                    Error::Disconnected,
+                )
+            {
+                return;
+            }
+            last_heartbeat = Instant::now();
+        }
+    }
+}
+
+/// Mark the session lost and retry until a panel opens or `stop` is set.
+///
+/// Returns `false` when the caller should stop the worker: either the session
+/// was asked to stop or the event receiver is gone.
+fn recover(
+    reader: &mut StreamDockDevice,
+    info: &DeviceInfo,
+    writer: &Mutex<Option<StreamDockDevice>>,
+    state: &Mutex<ConnectionState>,
+    events: &Sender<DeckEvent>,
+    stop: &AtomicBool,
+    error: Error,
+) -> bool {
+    if let Ok(mut guard) = lock(writer) {
+        *guard = None;
+    }
+    if let Ok(mut guard) = lock(state) {
+        *guard = ConnectionState::Lost;
+    }
+    if events.send(DeckEvent::Disconnected(error)).is_err() {
+        return false;
+    }
+
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(RECONNECT_DELAY);
+
+        // Try the remembered path first: it is ~1 ms against ~170 ms for
+        // enumeration, and it is the common case after a replug.
+        let reopened = StreamDockDevice::open_known(&info.path, info.model).or_else(|_| {
+            device::first_vendor_interface().and_then(|fresh| StreamDockDevice::open(&fresh))
+        });
+        let Ok(fresh) = reopened else {
+            continue;
+        };
+        let Ok(fresh_reader) = StreamDockDevice::open_reader(info) else {
+            continue;
+        };
+
+        // Whatever was down when the panel vanished cannot be trusted to
+        // release, so both handles start from a clean slate.
+        // Best effort: a poisoned tracker is not a reason to stay down.
+        let _ = fresh.reset_key_state();
+        let _ = fresh_reader.reset_key_state();
+        if let Ok(mut guard) = lock(writer) {
+            *guard = Some(fresh);
+        }
+        *reader = fresh_reader;
+        if let Ok(mut guard) = lock(state) {
+            *guard = ConnectionState::Connected;
+        }
+        if events.send(DeckEvent::Reconnected).is_err() {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Lock a mutex, turning poisoning into a driver error.
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    mutex.lock().map_err(|_| Error::LockPoisoned)
+}

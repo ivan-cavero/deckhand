@@ -12,6 +12,12 @@ use crate::{Error, Result};
 /// JPEG qualities tried in order until the frame fits the firmware limit.
 const QUALITY_LADDER: [u8; 8] = [90, 80, 70, 60, 50, 40, 30, 20];
 
+/// Frames per batch below which [`encode_many`] encodes inline.
+///
+/// A single frame is ~0.3 ms; the thread hand-off would dominate it, and a
+/// UI calling this per key would otherwise fan out a thread for every key.
+const PARALLEL_ENCODE_FLOOR: usize = 4;
+
 /// Resize, rotate and mirror an image exactly like the vendor tool does
 /// before encoding it as a JPEG.
 ///
@@ -28,6 +34,63 @@ pub fn prepare_for_panel(image: &DynamicImage, size: PanelSize) -> DynamicImage 
         .rotate90()
         .fliph()
         .flipv()
+}
+
+/// Encode a batch of frames in parallel, one thread per available core.
+///
+/// Encoding one 95x95 frame is ~0.3 ms, so a full 18-key repaint is ~5.5 ms
+/// serial and ~2 ms parallel. Results are returned in input order.
+///
+/// A batch stores its source images and sizes up front, because it must be
+/// able to hand one frame to each worker without borrowing the caller's
+/// images across threads.
+///
+/// # Errors
+///
+/// Propagates the first [`encode_for_device`] failure in any worker.
+pub fn encode_many(frames: &[(&DynamicImage, PanelSize)]) -> Result<Vec<Vec<u8>>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(frames.len().max(1));
+
+    // A single frame is cheaper to do inline than to hand to a thread.
+    if threads <= 1 {
+        return frames
+            .iter()
+            .map(|(frame, size)| encode_for_device(frame, *size))
+            .collect();
+    }
+
+    // Concurrent singletons (say, from a UI that repaints keys in parallel)
+    // would each spin a thread and thrash `available_parallelism`. Below a
+    // modest batch size the hand-off costs more than the encode.
+    if frames.len() < PARALLEL_ENCODE_FLOOR {
+        return frames
+            .iter()
+            .map(|(frame, size)| encode_for_device(frame, *size))
+            .collect();
+    }
+
+    let chunk_size = frames.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = frames
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|(frame, size)| encode_for_device(frame, *size))
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut encoded = Vec::with_capacity(frames.len());
+        for handle in handles {
+            let chunk = handle.join().map_err(|_| Error::EncodePanicked)??;
+            encoded.extend(chunk);
+        }
+        Ok(encoded)
+    })
 }
 
 /// Encode an image for the device, reducing JPEG quality until it fits the

@@ -3,7 +3,7 @@
 
 use streamdock_core::protocol::{
     self, clear_all, clear_key, firmware_query, heartbeat, image_chunks, image_header, qucmd,
-    refresh, session_hello, set_brightness, sleep, upload_end, wake, LogoKind,
+    refresh, session_hello, set_brightness, sleep, wake, LogoKind,
 };
 use streamdock_core::{image_util, Model, MODEL_293SV3, REPORT_ID, REPORT_SIZE};
 
@@ -60,7 +60,6 @@ fn logo_header_matches_the_captured_splash_upload() {
         expected[..]
     );
     assert_eq!(LogoKind::Button as u8, 0x01);
-    assert_eq!(LogoKind::Splash as u8, 0x02);
 }
 
 #[test]
@@ -92,9 +91,8 @@ fn image_upload_writes_a_bat_header_chunks_and_refresh() {
     assert_eq!(chunks.len(), 7);
     assert!(chunks.iter().all(|chunk| chunk[0] == REPORT_ID));
 
-    // STP comes after the last chunk, never `ULEND`, on this model.
+    // `STP` is the commit this model uses; `ULEND` belongs to other families.
     assert!(refresh()[6..9].eq(b"STP"));
-    assert!(upload_end()[6..11].eq(b"ULEND"));
 }
 
 #[test]
@@ -161,7 +159,8 @@ fn the_status_strip_sits_to_the_right_of_the_grid() {
 
 #[test]
 fn a_key_edge_round_trips_through_the_reported_id() {
-    // Hardware check: the top-left key reports id 13 (see probe-read.txt).
+    // Hardware check: the top-left key reports id 13. See the capture in
+    // `research/notes/input-2026-11-11.md`.
     for (logical, output_id) in [(0usize, 13u8), (14, 3), (15, 16), (17, 18)] {
         assert_eq!(MODEL_293SV3.output_id(logical), Some(output_id));
         assert_eq!(MODEL_293SV3.logical_from_input(output_id), Some(logical));
@@ -190,6 +189,7 @@ fn clear_key_targets_the_display_id_not_the_logical_index() {
 #[test]
 fn models_are_matched_from_usb_ids_only() {
     assert_eq!(Model::from_ids(0x6603, 0x1014), Some(MODEL_293SV3));
-    assert_eq!(Model::from_ids(0x6603, 0x1005), Some(MODEL_293SV3));
+    // 0x1005 is the 293V3, a different geometry, so it must not match.
+    assert_eq!(Model::from_ids(0x6603, 0x1005), None);
     assert_eq!(Model::from_ids(0x6603, 0x1015), None);
 }

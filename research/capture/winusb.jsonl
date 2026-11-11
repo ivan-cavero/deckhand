@@ -1,0 +1,2 @@
+{"t": 1794350329.1378884, "msg": {"type": "error", "description": "TypeError: cannot define variable 'send'", "stack": "TypeError: cannot define variable 'send'\n    at <eval> (/script1.js:1)", "fileName": "/script1.js", "lineNumber": 1, "columnNumber": 1}}
+{"t": 1794350393.926318, "msg": {"type": "error", "description": "TypeError: cannot define variable 'send'", "stack": "TypeError: cannot define variable 'send'\n    at <eval> (/script1.js:1)", "fileName": "/script1.js", "lineNumber": 1, "columnNumber": 1}}

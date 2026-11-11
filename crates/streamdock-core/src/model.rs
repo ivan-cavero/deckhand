@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 pub const VENDOR_ID: u16 = 0x6603;
 pub const PRODUCT_ID_293SV3: u16 = 0x1014;
-pub const PRODUCT_ID_293SV3_1005: u16 = 0x1005;
+// `0x1005` is the StreamDock293V3, a different model: 800x480 canvas, 112x112
+// keys, 180-degree rotation (vendor SDK, `StreamDock293V3`). It is not this
+// panel and must not match here.
 
 /// Vendor-defined HID usage page used by the Stream Dock family.
 pub const USAGE_PAGE: u16 = 0xFFA0;
@@ -103,7 +105,8 @@ impl fmt::Display for Model {
 
 /// Main keys are wired in columns from right to left: id 13 is the top-left
 /// key and id 3 is the bottom-right key. The status strip uses ids 16, 17 and
-/// 18 from top to bottom. Verified against the hardware in `probe-read.txt`.
+/// 18 from top to bottom. Verified against the hardware in
+/// `research/notes/input-2026-11-11.md`.
 const OUTPUT_MAP: [u8; TOTAL_CONTROLS] = [
     13, 10, 7, 4, 1, // row 0
     14, 11, 8, 5, 2, // row 1
@@ -123,7 +126,7 @@ impl Model {
     #[must_use]
     pub fn from_ids(vendor_id: u16, product_id: u16) -> Option<Self> {
         match (vendor_id, product_id) {
-            (VENDOR_ID, PRODUCT_ID_293SV3 | PRODUCT_ID_293SV3_1005) => Some(Self::StreamDock293Sv3),
+            (VENDOR_ID, PRODUCT_ID_293SV3) => Some(Self::StreamDock293Sv3),
             _ => None,
         }
     }
@@ -133,26 +136,6 @@ impl Model {
         match self {
             Self::StreamDock293Sv3 => "Stream Dock 293SV3",
         }
-    }
-
-    #[must_use]
-    pub fn rows(self) -> usize {
-        MAIN_ROWS
-    }
-
-    #[must_use]
-    pub fn columns(self) -> usize {
-        MAIN_COLUMNS
-    }
-
-    #[must_use]
-    pub fn main_key_count(self) -> usize {
-        MAIN_KEY_COUNT
-    }
-
-    #[must_use]
-    pub fn side_cell_count(self) -> usize {
-        SIDE_CELL_COUNT
     }
 
     #[must_use]
@@ -174,14 +157,8 @@ impl Model {
             .filter(|index| *index < SIDE_CELL_COUNT)
     }
 
-    /// Logical index of the `index`-th status cell.
-    #[must_use]
-    pub fn side_logical(self, index: usize) -> Option<usize> {
-        (index < SIDE_CELL_COUNT).then_some(MAIN_KEY_COUNT + index)
-    }
-
-    /// Logical index for a main-grid cell. Side cells are addressed through
-    /// [`Model::side_logical`].
+    /// Logical index for a main-grid cell. The status strip is not part of the
+    /// grid and has no row/column address.
     #[must_use]
     pub fn logical(self, row: usize, column: usize) -> Option<usize> {
         if row >= MAIN_ROWS || column >= MAIN_COLUMNS {
@@ -353,11 +330,14 @@ mod tests {
             Model::from_ids(VENDOR_ID, PRODUCT_ID_293SV3),
             Some(MODEL_293SV3)
         );
-        assert_eq!(
-            Model::from_ids(VENDOR_ID, PRODUCT_ID_293SV3_1005),
-            Some(MODEL_293SV3)
-        );
         assert_eq!(Model::from_ids(VENDOR_ID, 0xFFFF), None);
         assert_eq!(Model::from_ids(0x1234, PRODUCT_ID_293SV3), None);
+    }
+
+    #[test]
+    fn a_different_293_model_is_not_this_panel() {
+        // 0x1005 is the StreamDock293V3: 800x480, 112x112 keys, 180 rotation.
+        // Treating it as a 293SV3 would paint the wrong geometry.
+        assert_eq!(Model::from_ids(VENDOR_ID, 0x1005), None);
     }
 }
