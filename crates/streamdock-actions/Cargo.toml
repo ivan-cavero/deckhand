@@ -1,0 +1,28 @@
+[package]
+name = "streamdock-actions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Key actions for the Stream Dock: launch, hotkeys, text, media, URLs"
+
+[features]
+default = ["win32"]
+# Real input injection and process launching. Off in tests that inspect the
+# decoded actions without touching the machine.
+win32 = []
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+url = "2"
+# Only the Windows API surface this crate needs: input injection and ShellExecute.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+[lints]
+workspace = true

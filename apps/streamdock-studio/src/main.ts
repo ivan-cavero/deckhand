@@ -399,14 +399,25 @@ applyProfileButton.addEventListener("click", () => {
 });
 
 void listen<KeyPayload>("key", ({ payload }) => {
-  if (payload.logical === null) return;
-  const node = keyNodes.get(payload.logical);
+  const logical = payload.logical;
+  if (logical === null) return;
+  const node = keyNodes.get(logical);
   if (!node) return;
   node.classList.toggle("down", payload.pressed);
   if (payload.pressed) {
-    log(`key ${payload.logical + 1} down`);
+    log(`key ${logical + 1} down`);
+    // Fire on press: waiting for the release makes a launcher feel laggy.
+    // `heldMs` still reaches the UI for long-press rules built on top.
+    const profile = profileSelect.value;
+    if (profile) {
+      void invoke<number>("run_key_actions", { profile, logical })
+        .then((steps) => {
+          if (steps > 0) log(`key ${logical + 1} ran ${steps} action(s)`);
+        })
+        .catch((error) => log(`action failed: ${String(error)}`));
+    }
   } else if (payload.heldMs !== null) {
-    log(`key ${payload.logical + 1} up · held ${payload.heldMs} ms`);
+    log(`key ${logical + 1} up · held ${payload.heldMs} ms`);
   }
 });
 

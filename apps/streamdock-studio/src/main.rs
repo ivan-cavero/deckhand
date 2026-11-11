@@ -214,6 +214,66 @@ fn set_key_from_file(
     paint_from_file(logical, path, session)
 }
 
+// ---- actions --------------------------------------------------------------
+
+/// Assign an action chain to a control in a profile.
+#[tauri::command]
+fn set_key_actions(
+    app: AppHandle,
+    profile: String,
+    logical: usize,
+    actions: Vec<streamdock_actions::Action>,
+) -> Result<ConfigView, String> {
+    let dir = config_dir(&app)?;
+    let mut config = config::load(&dir).map_err(|error| error.to_string())?;
+    let entry = config
+        .profiles
+        .get_mut(&profile)
+        .ok_or_else(|| format!("no profile named {profile:?}"))?;
+    let slot = entry
+        .keys
+        .iter_mut()
+        .find(|slot| slot.logical == logical)
+        .ok_or_else(|| format!("key {} is not assigned in {profile:?}", logical + 1))?;
+    slot.actions = actions;
+    config::save(&dir, &config).map_err(|error| error.to_string())?;
+    read_config(app)
+}
+
+/// Run the action chain configured for a control, if any.
+///
+/// Called on press, not release: a launcher that waits for the release feels
+/// laggy, and the hold duration is still reported to the UI for long-press
+/// rules the user builds on top.
+#[tauri::command]
+fn run_key_actions(app: AppHandle, profile: String, logical: usize) -> Result<usize, String> {
+    let dir = config_dir(&app)?;
+    let config = config::load(&dir).map_err(|error| error.to_string())?;
+    let Some(slot) = config
+        .profiles
+        .get(&profile)
+        .and_then(|profile| profile.keys.iter().find(|slot| slot.logical == logical))
+    else {
+        return Ok(0);
+    };
+    if slot.actions.is_empty() {
+        return Ok(0);
+    }
+
+    let executor = streamdock_actions::WindowsExecutor;
+    let steps = slot.actions.len();
+    // Move the chain into the thread: the config it came from is dropped here.
+    let chain = slot.actions.clone();
+    // The chain can take seconds (waits, process launches); never block the
+    // IPC thread or the UI freezes.
+    std::thread::spawn(move || {
+        if let Err((index, error)) = streamdock_actions::run_chain(&chain, &executor) {
+            eprintln!("action step {} failed: {error}", index + 1);
+        }
+    });
+    Ok(steps)
+}
+
 // ---- profiles ------------------------------------------------------------
 
 /// The stored document, plus where it came from.
@@ -495,6 +555,8 @@ fn main() {
             unassign_key,
             apply_profile,
             remember_boot_background,
+            set_key_actions,
+            run_key_actions,
         ])
         .run(tauri::generate_context!())
         .unwrap_or_else(|error| {

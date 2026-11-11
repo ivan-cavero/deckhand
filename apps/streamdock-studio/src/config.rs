@@ -26,6 +26,9 @@ pub struct KeySlot {
     /// Absolute path to the image file. Kept as a path rather than the pixels
     /// so a profile stays small and the user can move images on disk.
     pub image: String,
+    /// What pressing this key does, if anything.
+    #[serde(default)]
+    pub actions: Vec<streamdock_actions::Action>,
 }
 
 /// A named set of key assignments.
@@ -56,6 +59,7 @@ impl Profile {
         self.keys.push(KeySlot {
             logical,
             image: image.to_owned(),
+            actions: Vec::new(),
         });
         self.keys.sort_by_key(|slot| slot.logical);
     }
