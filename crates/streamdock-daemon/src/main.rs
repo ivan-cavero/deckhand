@@ -55,6 +55,8 @@ fn main() -> ExitCode {
         let shared = Arc::clone(&shared);
         thread::spawn(move || server::run(&listener, &shared));
     }
+    #[cfg(windows)]
+    streamdock_daemon::autoswitch::spawn(Arc::clone(&shared));
     let _ = stopped.recv();
     // Let the reply to the shutdown request reach its client.
     thread::sleep(Duration::from_millis(100));

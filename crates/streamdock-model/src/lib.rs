@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod paths;
+pub mod settings;
 
-pub use config::{Config, KeySlot, Profile};
+pub use config::{AltFace, Config, Face, Fit, IconStyle, KeySlot, Policy, Profile, WidgetKind};
 pub use streamdock_actions::{Action, MediaKey, Modifier};

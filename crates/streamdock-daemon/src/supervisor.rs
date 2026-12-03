@@ -6,9 +6,11 @@ use std::thread;
 use std::time::Duration;
 
 use streamdock_hid::{DeckEvent, DeckSession};
-use streamdock_ipc::Event;
+use streamdock_ipc::{Event, Request};
 
+use crate::chains::SwitchFn;
 use crate::engine::{lock, Shared};
+use crate::link::Deck;
 
 /// How often an idle supervisor wakes to notice the daemon is stopping.
 const POLL: Duration = Duration::from_millis(500);
@@ -25,7 +27,7 @@ pub fn run(shared: &Shared) {
             continue;
         };
         let session = Arc::new(session);
-        lock(shared).connected(Arc::clone(&session));
+        lock(shared).connected(Arc::clone(&session) as Deck);
         if let Some(started) = crate::STARTED.get() {
             eprintln!(
                 "sdd: deck ready {:.1} ms after start",
@@ -37,28 +39,44 @@ pub fn run(shared: &Shared) {
     }
 }
 
+/// How a chain switches profile: through the engine, like a client's `ApplyProfile`.
+fn switcher(shared: &Shared) -> SwitchFn {
+    let shared = Shared::clone(shared);
+    Arc::new(move |name: &str| {
+        lock(&shared)
+            .handle(Request::ApplyProfile {
+                name: name.to_owned(),
+            })
+            .map(|_| ())
+    })
+}
+
 /// Handle events from one session until its worker ends.
 fn pump(shared: &Shared, session: &DeckSession) {
     loop {
         match session.recv_event_timeout(POLL) {
             Ok(DeckEvent::Key(event)) => {
-                let chain = if event.pressed {
-                    event
-                        .logical
-                        .and_then(|logical| lock(shared).chain_for(logical))
-                } else {
-                    None
+                let (runner, chain) = {
+                    let mut engine = lock(shared);
+                    let chain = event.logical.and_then(|logical| {
+                        if event.pressed {
+                            engine.on_press(logical)
+                        } else {
+                            engine.on_release(logical)
+                        }
+                    });
+                    engine.broadcast(&Event::Key {
+                        key_id: event.key_id,
+                        logical: event.logical,
+                        pressed: event.pressed,
+                        held_ms: event
+                            .held
+                            .and_then(|held| u64::try_from(held.as_millis()).ok()),
+                    });
+                    (engine.runner(), chain)
                 };
-                lock(shared).broadcast(&Event::Key {
-                    key_id: event.key_id,
-                    logical: event.logical,
-                    pressed: event.pressed,
-                    held_ms: event
-                        .held
-                        .and_then(|held| u64::try_from(held.as_millis()).ok()),
-                });
                 if let Some(chain) = chain {
-                    run_chain(chain);
+                    runner.spawn(chain, switcher(shared));
                 }
             }
             Ok(DeckEvent::Reconnected) => lock(shared).reconnected(),
@@ -67,17 +85,4 @@ fn pump(shared: &Shared, session: &DeckSession) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
-}
-
-/// Run a chain on its own thread: it can wait or launch programs for seconds.
-fn run_chain(chain: Vec<streamdock_actions::Action>) {
-    #[cfg(windows)]
-    thread::spawn(move || {
-        let executor = streamdock_actions::WindowsExecutor;
-        if let Err((index, error)) = streamdock_actions::run_chain(&chain, &executor) {
-            eprintln!("sdd: action step {} failed: {error}", index + 1);
-        }
-    });
-    #[cfg(not(windows))]
-    drop(chain);
 }

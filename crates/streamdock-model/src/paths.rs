@@ -30,6 +30,12 @@ pub fn default_config_dir() -> Option<PathBuf> {
     })
 }
 
+/// Where imported images, animations and baked faces are kept: `<config>/assets`.
+#[must_use]
+pub fn assets_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("assets")
+}
+
 fn config_root() -> Option<PathBuf> {
     if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)

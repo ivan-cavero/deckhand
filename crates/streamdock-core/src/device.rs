@@ -461,6 +461,25 @@ impl StreamDockDevice {
     /// The single place that turns a JPEG into wire traffic, so the header,
     /// the chunks and the commit cannot drift apart between the per-key entry
     /// points.
+    /// Upload an already encoded frame to one control **without** committing it.
+    ///
+    /// Call [`StreamDockDevice::refresh`] once afterwards to make every queued
+    /// frame visible. This is what lets many animated keys share one `STP`:
+    /// `paint_panel` does the same thing for a whole profile.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownControl`] for a control the model does not have,
+    /// [`Error::ImageTooLarge`] over the firmware limit, or a write failure.
+    pub fn queue_key_jpeg(&self, logical: usize, jpeg: &[u8]) -> Result<()> {
+        let cell = self.cell(logical)?;
+        self.write_report(&protocol::image_header(jpeg.len(), cell.output_id)?)?;
+        for chunk in protocol::image_chunks(jpeg) {
+            self.write_report(&chunk)?;
+        }
+        Ok(())
+    }
+
     fn upload_jpeg(&self, cell: Cell, jpeg: &[u8]) -> Result<()> {
         self.write_report(&protocol::image_header(jpeg.len(), cell.output_id)?)?;
         for chunk in protocol::image_chunks(jpeg) {

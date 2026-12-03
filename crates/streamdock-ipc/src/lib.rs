@@ -16,7 +16,7 @@ use interprocess::local_socket::{prelude::*, GenericNamespaced, ListenerOptions}
 pub use interprocess::local_socket::{Listener, Stream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use streamdock_model::{Action, Config};
+use streamdock_model::Config;
 
 /// Name of the local socket. On Windows this is `\\.\pipe\streamdock-studio`.
 pub const SOCKET_NAME: &str = "streamdock-studio";
@@ -38,18 +38,15 @@ pub enum Request {
     DeleteProfile { name: String },
     /// Paint a profile on the deck and make it the active one.
     ApplyProfile { name: String },
-    /// Set or clear the image on one key, and repaint that key if the profile is active.
-    SetKeyImage {
-        profile: String,
-        logical: usize,
-        image: Option<String>,
+    /// Create or replace a profile with the one given. `previous` is the name it had when the
+    /// editor loaded it, so a rename replaces instead of duplicating. Everything is validated first.
+    PutProfile {
+        profile: Box<streamdock_model::Profile>,
+        previous: Option<String>,
     },
-    /// Replace the action chain on a key that already has an image.
-    SetKeyActions {
-        profile: String,
-        logical: usize,
-        actions: Vec<Action>,
-    },
+    /// Replace the splash the deck shows at power-on. **Irreversible without the factory image**:
+    /// the daemon refuses unless `confirm` is true.
+    SetBootLogo { path: String, confirm: bool },
     /// Backlight, 0..=100.
     SetBrightness { percent: u8 },
     /// Wake the panel.
@@ -199,10 +196,9 @@ mod tests {
     fn a_request_round_trips_through_a_line() {
         let message = ClientMessage {
             id: 7,
-            request: Request::SetKeyImage {
-                profile: "Work".into(),
-                logical: 4,
-                image: Some("C:/img/a.png".into()),
+            request: Request::PutProfile {
+                profile: Box::new(streamdock_model::Profile::empty("Work")),
+                previous: Some("Old".into()),
             },
         };
         let mut wire = Vec::new();
@@ -212,6 +208,19 @@ mod tests {
             .expect("read")
             .expect("one");
         assert_eq!(back, message);
+    }
+
+    #[test]
+    fn the_boot_logo_request_carries_its_confirmation() {
+        let line = serde_json::to_string(&Request::SetBootLogo {
+            path: "a.png".into(),
+            confirm: false,
+        })
+        .expect("json");
+        assert_eq!(
+            line,
+            r#"{"type":"setBootLogo","path":"a.png","confirm":false}"#
+        );
     }
 
     #[test]

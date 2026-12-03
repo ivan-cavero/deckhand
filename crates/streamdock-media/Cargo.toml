@@ -1,0 +1,15 @@
+[package]
+name = "streamdock-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Turn images, GIFs, animated WebP/APNG and videos into frames a Stream Dock key can show"
+
+[dependencies]
+streamdock-core = { path = "../streamdock-core" }
+image = { workspace = true, features = ["gif", "png", "webp"] }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

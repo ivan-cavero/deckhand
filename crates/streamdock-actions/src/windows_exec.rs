@@ -31,6 +31,12 @@ impl Executor for WindowsExecutor {
                 sleep(Duration::from_millis(*millis));
                 Ok(())
             }
+            Action::KeyDown { key, modifiers } => key_edge(key, modifiers, false),
+            Action::KeyUp { key, modifiers } => key_edge(key, modifiers, true),
+            // Switching profiles is the daemon's business; reaching an executor is a bug in the caller.
+            Action::SwitchProfile { .. } => Err(ActionError::Platform(
+                "a profile switch is handled by the daemon".to_owned(),
+            )),
         }
     }
 }
@@ -175,6 +181,24 @@ fn hotkey(key: &str, modifiers: &[Modifier], repeat: u8) -> Result<(), ActionErr
         }
     }
     Ok(())
+}
+
+/// Press (`up == false`) or release a key and its modifiers, without the other half.
+fn key_edge(key: &str, modifiers: &[Modifier], up: bool) -> Result<(), ActionError> {
+    let code = virtual_key(key)?;
+    let mut inputs = Vec::with_capacity(modifiers.len() + 1);
+    if up {
+        inputs.push(win::key(code, true));
+        for modifier in modifiers.iter().rev() {
+            inputs.push(win::key(modifier_code(*modifier), true));
+        }
+    } else {
+        for modifier in modifiers {
+            inputs.push(win::key(modifier_code(*modifier), false));
+        }
+        inputs.push(win::key(code, false));
+    }
+    win::send(&inputs).map_err(ActionError::Platform)
 }
 
 const fn modifier_code(modifier: Modifier) -> u16 {

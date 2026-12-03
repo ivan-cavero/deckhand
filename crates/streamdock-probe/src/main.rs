@@ -69,6 +69,86 @@ const BENCH_FPS: u64 = 30;
 /// system temp directory.
 const STARTUP_CACHE_NAME: &str = "streamdock-path-cache.txt";
 
+/// `anim FILE [KEYS] [SECONDS] [FPS]`: play an image, GIF, `WebP` or APNG on the first KEYS keys
+/// (1..=15, default 1) and report how many frames per second the USB link really delivered.
+#[allow(clippy::cast_precision_loss)] // counters printed as rates
+fn anim() -> CliResult {
+    use std::time::{Duration, Instant};
+    let args: Vec<String> = std::env::args().collect();
+    let path = args
+        .get(2)
+        .ok_or_else(|| CliError::usage("usage: anim FILE [KEYS] [SECONDS] [FPS]".to_owned()))?;
+    let keys: usize = args
+        .get(3)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .clamp(1, 15);
+    let seconds: u64 = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(5);
+    let fps: Option<u64> = args.get(5).and_then(|v| v.parse().ok());
+
+    let deck = streamdock_hid::open_first()?;
+    deck.begin_session(80)?;
+    let size = deck
+        .model()
+        .image_size(0)
+        .ok_or_else(|| CliError::usage("this model has no key 0".to_owned()))?;
+    let media = streamdock_media::load(
+        std::path::Path::new(path),
+        size,
+        streamdock_media::Fit::Cover,
+    )
+    .map_err(|error| CliError::usage(error.to_string()))?;
+    let mut baked =
+        streamdock_media::bake(&media, size).map_err(|error| CliError::usage(error.to_string()))?;
+    if let Some(fps) = fps {
+        baked.delays = vec![Duration::from_millis(1000 / fps.max(1)); baked.jpegs.len()];
+    }
+    println!(
+        "{} frames, loop {:.2} s, {} bytes total ({} avg, {} max) on {keys} key(s) for {seconds} s",
+        baked.jpegs.len(),
+        baked.delays.iter().sum::<Duration>().as_secs_f64(),
+        baked.bytes(),
+        baked.bytes() / baked.jpegs.len(),
+        baked.jpegs.iter().map(Vec::len).max().unwrap_or(0),
+    );
+
+    let start = Instant::now();
+    let mut last = vec![usize::MAX; keys];
+    let (mut uploads, mut commits, mut slowest) = (0_u64, 0_u64, Duration::ZERO);
+    let mut tick_total = Duration::ZERO;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let tick = Instant::now();
+        let index = baked.frame_at(start.elapsed());
+        let mut sent = false;
+        for (key, seen) in last.iter_mut().enumerate() {
+            if *seen != index {
+                deck.queue_key_jpeg(key, &baked.jpegs[index])?;
+                *seen = index;
+                uploads += 1;
+                sent = true;
+            }
+        }
+        if sent {
+            deck.refresh()?;
+            commits += 1;
+            let took = tick.elapsed();
+            tick_total += took;
+            slowest = slowest.max(took);
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let secs = start.elapsed().as_secs_f64();
+    println!(
+        "{commits} commits ({:.1}/s), {uploads} key uploads ({:.1} per key per s); a commit took {:.1} ms on average, {:.1} ms at worst",
+        commits as f64 / secs,
+        uploads as f64 / secs / keys as f64,
+        tick_total.as_secs_f64() * 1000.0 / commits.max(1) as f64,
+        slowest.as_secs_f64() * 1000.0,
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "list".into());
@@ -115,6 +195,7 @@ fn main() -> ExitCode {
         }
         "bench" => bench(),
         "startup" => startup(),
+        "anim" => anim(),
         "live" => live(),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");

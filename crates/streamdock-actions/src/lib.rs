@@ -93,6 +93,20 @@ pub enum Action {
     Media { key: MediaKey },
     /// Wait, so a chain can settle between steps.
     Wait { millis: u64 },
+    /// Press a key (and modifiers) and keep it down until a matching `KeyUp` (push to talk).
+    KeyDown {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<Modifier>,
+    },
+    /// Release a key pressed by `KeyDown`.
+    KeyUp {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<Modifier>,
+    },
+    /// Make another profile the active one. Handled by the daemon, not by an executor.
+    SwitchProfile { name: String },
 }
 
 const fn one() -> u8 {
@@ -115,6 +129,9 @@ pub enum MediaKey {
 /// Problems an action can have before it is ever performed.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ActionError {
+    /// A profile switch with no profile named.
+    #[error("a profile switch needs a profile name")]
+    EmptyProfileName,
     /// The key name is not in [`VIRTUAL_KEYS`].
     #[error("unknown key {0:?}; add it to VIRTUAL_KEYS")]
     UnknownKey(String),
@@ -208,6 +225,19 @@ pub fn validate(action: &Action) -> Result<(), ActionError> {
             virtual_key(key).map(|_| ()).inspect(|()| {
                 debug_assert!(!modifiers.contains(&Modifier::Meta) || modifiers.len() > 1);
             })
+        }
+        Action::KeyDown { key, .. } | Action::KeyUp { key, .. } => {
+            if key.trim().is_empty() {
+                return Err(ActionError::EmptyHotkey);
+            }
+            virtual_key(key).map(|_| ())
+        }
+        Action::SwitchProfile { name } => {
+            if name.trim().is_empty() {
+                Err(ActionError::EmptyProfileName)
+            } else {
+                Ok(())
+            }
         }
         Action::TypeText { .. } | Action::Media { .. } | Action::Wait { .. } => Ok(()),
     }
