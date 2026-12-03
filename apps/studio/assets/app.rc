@@ -1,0 +1,32 @@
+// Windows resources: the application icon and the version block.
+// The numbers come from Cargo through build.rs (-D macros).
+#include <winver.h>
+
+1 ICON "app.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION VER_MAJOR, VER_MINOR, VER_PATCH, 0
+ PRODUCTVERSION VER_MAJOR, VER_MINOR, VER_PATCH, 0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "ProductName", "Stream Dock Studio"
+            VALUE "FileDescription", "Stream Dock Studio"
+            VALUE "InternalName", "studio"
+            VALUE "OriginalFilename", "studio.exe"
+            VALUE "FileVersion", VER_STR
+            VALUE "ProductVersion", VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

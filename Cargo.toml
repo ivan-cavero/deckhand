@@ -5,10 +5,11 @@ members = [
     "crates/streamdock-model",
     "crates/streamdock-ipc",
     "crates/streamdock-daemon",
+    "crates/streamdock-media",
     "crates/streamdock-probe",
     "crates/streamdock-actions",
     "crates/streamdock-widgets",
-    "apps/streamdock-studio",
+    "apps/studio",
 ]
 resolver = "2"
 

@@ -1,0 +1,31 @@
+[package]
+name = "streamdock-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native Stream Dock Studio window"
+
+[[bin]]
+name = "studio"
+path = "src/main.rs"
+
+[dependencies]
+streamdock-actions = { path = "../../crates/streamdock-actions", default-features = false }
+serde_json = "1"
+arboard = "3"
+rfd = "0.17"
+image = { workspace = true, features = ["png", "gif"] }
+streamdock-media = { path = "../../crates/streamdock-media" }
+streamdock-ipc = { path = "../../crates/streamdock-ipc" }
+streamdock-model = { path = "../../crates/streamdock-model" }
+streamdock-core = { path = "../../crates/streamdock-core" }
+winit = "0.30"
+softbuffer = "0.4"
+tiny-skia = "0.11"
+fontdue = "0.9"
+# SVG only: no text engine, no raster-image decoding, so the binary stays small.
+resvg = { version = "0.45", default-features = false }
+
+[build-dependencies]
+embed-resource = "3"

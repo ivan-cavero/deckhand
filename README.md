@@ -3,8 +3,21 @@
 A native console for the Mirabox / HotSpot Stream Dock 293SV3 (`USB 6603:1014`):
 15 LCD keys in a 5x3 grid plus a three-cell status strip.
 
-This repository currently holds the **Rust driver and its diagnostic CLI**.
-The desktop app is being rebuilt on top of them.
+Two programs, built from this workspace:
+
+* **`sdd`**, the daemon. It owns the deck: it paints profiles, plays animated keys, runs key
+  actions and switches profile when a program you named comes to the front. It keeps working
+  with no window open.
+* **`studio`**, the native window (no webview). It edits profiles, icons, pictures, animations
+  and macros, shows the deck and tests its keys live, and starts `sdd` when none is running.
+
+```
+cargo build --release -p streamdock-daemon -p streamdock-ui
+target/release/studio.exe        # starts target/release/sdd.exe next to it if needed
+```
+
+Your profiles and the pictures they use live in `%APPDATA%\StreamDockStudio`
+(`config.json`, `ui.json` for the theme and window size, `assets/`).
 
 ## Layout
 
@@ -12,14 +25,22 @@ The desktop app is being rebuilt on top of them.
 crates/
   streamdock-core/     the driver: protocol, model geometry, image pipeline (no OS code)
   streamdock-hid/      Windows HID backend (direct, no hidapi) and the background session
-  streamdock-model/    profiles, keys, action chains, persisted config
+  streamdock-model/    profiles, keys, faces, macros, persisted config and UI settings
   streamdock-ipc/      daemon <-> client messages over a local socket
   streamdock-daemon/   sdd: the resident process that owns the deck
+  streamdock-media/    pictures, GIF, WebP, APNG and video turned into key frames
+  streamdock-actions/  what a key press does (hotkeys, hold, text, launch, media, ...)
+  streamdock-widgets/  clock, date and text faces
   streamdock-probe/    a CLI that exercises every driver command
+apps/studio/           the window
 docs/architecture.md   crates, processes, measurements, open gaps
 docs/protocol.md       the wire format, with what is and is not verified
-research/              vendor HID captures, firmware strings, extracted symbols
+docs/firmware.md       what the firmware image contains (offline analysis)
+docs/design/vision.md  the design and where it goes
+research/              vendor HID captures, firmware strings, ecosystem research
 ```
+
+Third-party fonts and icons are listed, with licenses, in `apps/studio/assets/NOTICE.md`.
 
 ## Using the driver
 
