@@ -1,0 +1,25 @@
+[package]
+name = "streamdock-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "sdd: the resident process that owns the Stream Dock, runs its actions and serves the UI"
+
+[lib]
+name = "streamdock_daemon"
+
+[[bin]]
+name = "sdd"
+path = "src/main.rs"
+
+[dependencies]
+streamdock-core = { path = "../streamdock-core" }
+streamdock-hid = { path = "../streamdock-hid" }
+streamdock-model = { path = "../streamdock-model" }
+streamdock-ipc = { path = "../streamdock-ipc" }
+streamdock-actions = { path = "../streamdock-actions" }
+image = { workspace = true, features = ["png"] }
+
+[lints]
+workspace = true

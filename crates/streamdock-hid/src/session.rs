@@ -18,7 +18,7 @@
 //! (~1 ms, reusing the path) and only falls back to enumeration when that fails.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -72,7 +72,8 @@ pub enum DeckEvent {
 pub struct DeckSession {
     writer: Arc<Mutex<Option<StreamDockDevice>>>,
     state: Arc<Mutex<ConnectionState>>,
-    events: Receiver<DeckEvent>,
+    // Behind a mutex only so the session is `Sync`: one consumer reads it.
+    events: Mutex<Receiver<DeckEvent>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -130,7 +131,7 @@ impl DeckSession {
         Ok(Self {
             writer,
             state,
-            events,
+            events: Mutex::new(events),
             stop,
             worker: Some(worker),
         })
@@ -152,12 +153,33 @@ impl DeckSession {
         action(device)
     }
 
-    /// Events from the panel: key edges and connection changes.
+    /// The next event, if one is already waiting.
     ///
-    /// The channel closes when the session stops.
-    #[must_use]
-    pub fn events(&self) -> &Receiver<DeckEvent> {
-        &self.events
+    /// The channel closes when the session stops, which shows as
+    /// [`TryRecvError::Disconnected`].
+    ///
+    /// # Errors
+    ///
+    /// `Empty` when nothing is waiting, `Disconnected` once the session stopped.
+    pub fn try_recv_event(&self) -> std::result::Result<DeckEvent, TryRecvError> {
+        let events = self.events.lock().map_err(|_| TryRecvError::Disconnected)?;
+        events.try_recv()
+    }
+
+    /// Wait up to `timeout` for the next event: key edges and connection changes.
+    ///
+    /// # Errors
+    ///
+    /// `Timeout` when nothing arrived, `Disconnected` once the session stopped.
+    pub fn recv_event_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<DeckEvent, RecvTimeoutError> {
+        let events = self
+            .events
+            .lock()
+            .map_err(|_| RecvTimeoutError::Disconnected)?;
+        events.recv_timeout(timeout)
     }
 
     /// Current connection state, without waiting for an event.

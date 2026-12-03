@@ -12,7 +12,11 @@ The desktop app is being rebuilt on top of them.
 crates/
   streamdock-core/     the driver: protocol, model geometry, image pipeline (no OS code)
   streamdock-hid/      Windows HID backend (direct, no hidapi) and the background session
+  streamdock-model/    profiles, keys, action chains, persisted config
+  streamdock-ipc/      daemon <-> client messages over a local socket
+  streamdock-daemon/   sdd: the resident process that owns the deck
   streamdock-probe/    a CLI that exercises every driver command
+docs/architecture.md   crates, processes, measurements, open gaps
 docs/protocol.md       the wire format, with what is and is not verified
 research/              vendor HID captures, firmware strings, extracted symbols
 ```

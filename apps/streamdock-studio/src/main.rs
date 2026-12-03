@@ -586,7 +586,7 @@ fn spawn_drain(app: &AppHandle, session: Shared) {
             return;
         };
         loop {
-            match deck.events().try_recv() {
+            match deck.try_recv_event() {
                 Ok(DeckEvent::Key(event)) => {
                     let _ = handle.emit("key", KeyPayload::from(event));
                 }

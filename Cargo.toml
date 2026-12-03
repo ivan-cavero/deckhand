@@ -2,6 +2,9 @@
 members = [
     "crates/streamdock-core",
     "crates/streamdock-hid",
+    "crates/streamdock-model",
+    "crates/streamdock-ipc",
+    "crates/streamdock-daemon",
     "crates/streamdock-probe",
     "crates/streamdock-actions",
     "crates/streamdock-widgets",

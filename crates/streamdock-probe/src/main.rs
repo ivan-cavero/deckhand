@@ -752,7 +752,7 @@ fn live() -> CliResult {
     let mut keys = 0_usize;
 
     while started.elapsed() < WATCH_TIME {
-        match session.events().recv_timeout(WATCH_SLICE) {
+        match session.recv_event_timeout(WATCH_SLICE) {
             Ok(DeckEvent::Key(event)) => {
                 keys += 1;
                 let phase = if event.pressed { "down" } else { "up  " };
