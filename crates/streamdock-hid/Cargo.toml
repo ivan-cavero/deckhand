@@ -1,0 +1,28 @@
+[package]
+name = "streamdock-hid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Operating-system HID backend and background session for Stream Dock panels"
+
+[dependencies]
+streamdock-core = { path = "../streamdock-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+] }
+
+# Other platforms keep hidapi until they get a native backend.
+[target.'cfg(not(windows))'.dependencies]
+hidapi.workspace = true
+
+[lints]
+workspace = true

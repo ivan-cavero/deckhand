@@ -5,27 +5,18 @@
 //! the former is used.
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::CString;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use hidapi::{HidApi, HidDevice};
 #[cfg(feature = "serde")]
 use serde::Serialize;
 
-use crate::model::{Cell, Model, Position, USAGE_ID, USAGE_PAGE, VENDOR_ID};
+use crate::model::{Cell, Model, Position, USAGE_ID, USAGE_PAGE};
 use crate::protocol::{self, Report};
 use crate::{Error, Result};
-
-/// One hidapi context for the whole process.
-///
-/// `HidApi::new()` enumerates every HID interface on the machine, which costs
-/// ~180 ms on Windows and is wasted once a device path is known. The context
-/// is only needed to turn a path into a handle, so it is built once and shared.
-static HID_CONTEXT: Mutex<Option<HidApi>> = Mutex::new(None);
 
 /// Upper bound on cached frames.
 ///
@@ -36,77 +27,23 @@ static HID_CONTEXT: Mutex<Option<HidApi>> = Mutex::new(None);
 const MAX_CACHED_FRAMES: usize = 64;
 
 /// The byte-level HID backend, behind a trait so the driver's own logic can be
-/// tested without a physical panel.
+/// tested without a physical panel and so the operating-system code lives in
+/// a separate crate (`streamdock-hid`) instead of in the driver.
 ///
-/// The method names and signatures mirror [`HidDevice`] exactly, so the trait
-/// is invisible in every call site inside this module. Only the four
-/// operations the driver actually uses are here; nothing is added "for
-/// completeness".
-trait Transport: fmt::Debug + Send {
-    fn write(&self, data: &[u8]) -> std::result::Result<usize, hidapi::HidError>;
-    fn read_timeout(
-        &self,
-        buffer: &mut [u8],
-        timeout_ms: i32,
-    ) -> std::result::Result<usize, hidapi::HidError>;
-    fn get_feature_report(&self, buffer: &mut [u8])
-        -> std::result::Result<usize, hidapi::HidError>;
-    fn get_input_report(&self, buffer: &mut [u8]) -> std::result::Result<usize, hidapi::HidError>;
-}
-
-impl Transport for HidDevice {
-    fn write(&self, data: &[u8]) -> std::result::Result<usize, hidapi::HidError> {
-        HidDevice::write(self, data)
-    }
-
-    fn read_timeout(
-        &self,
-        buffer: &mut [u8],
-        timeout_ms: i32,
-    ) -> std::result::Result<usize, hidapi::HidError> {
-        HidDevice::read_timeout(self, buffer, timeout_ms)
-    }
-
-    fn get_feature_report(
-        &self,
-        buffer: &mut [u8],
-    ) -> std::result::Result<usize, hidapi::HidError> {
-        HidDevice::get_feature_report(self, buffer)
-    }
-
-    fn get_input_report(&self, buffer: &mut [u8]) -> std::result::Result<usize, hidapi::HidError> {
-        HidDevice::get_input_report(self, buffer)
-    }
-}
-
-/// Pay the one-time hidapi initialization cost now.
-///
-/// In a GUI this belongs off the main thread: it is ~170 ms of work that
-/// happens exactly once per process, and doing it on the startup path makes
-/// the window wait for no reason. A later [`StreamDockDevice::open`] then
-/// finds the context ready.
-///
-/// # Errors
-///
-/// Returns [`Error::Hid`] if hidapi cannot initialize.
-pub fn warm_up() -> Result<()> {
-    with_hid_context(|_| Ok(()))
-}
-
-/// Run `action` with the process-wide hidapi context, creating it on first use.
-fn with_hid_context<T>(action: impl FnOnce(&HidApi) -> Result<T>) -> Result<T> {
-    with_hid_context_mut(|api| action(api))
-}
-
-/// Run `action` with the context mutably, for the one operation that needs it:
-/// refreshing the device list in place instead of building a second context.
-fn with_hid_context_mut<T>(action: impl FnOnce(&mut HidApi) -> Result<T>) -> Result<T> {
-    let mut guard = HID_CONTEXT.lock().map_err(|_| Error::HidContextPoisoned)?;
-    if guard.is_none() {
-        *guard = Some(HidApi::new()?);
-    }
-    let api = guard.as_mut().ok_or(Error::HidContextPoisoned)?;
-    action(api)
+/// Reports use the device's own framing. `write` takes a full output report
+/// whose first byte is the report id. `read_timeout` returns the input report
+/// **without** the report id byte when the id is zero, which is how every
+/// reader in this crate expects it. The two `get_*_report` calls keep the id in
+/// byte 0 of the buffer.
+pub trait Transport: fmt::Debug + Send {
+    /// Write one output report. Returns the bytes accepted.
+    fn write(&self, data: &[u8]) -> std::io::Result<usize>;
+    /// Read one input report, waiting at most `timeout_ms`. `Ok(0)` is a timeout.
+    fn read_timeout(&self, buffer: &mut [u8], timeout_ms: i32) -> std::io::Result<usize>;
+    /// Read a feature report; `buffer[0]` holds the report id.
+    fn get_feature_report(&self, buffer: &mut [u8]) -> std::io::Result<usize>;
+    /// Read the buffered input report; `buffer[0]` holds the report id.
+    fn get_input_report(&self, buffer: &mut [u8]) -> std::io::Result<usize>;
 }
 
 /// Maximum input report the vendor app reads (`IOCTL_HID_GET_INPUT_REPORT`).
@@ -121,7 +58,7 @@ const MAX_FIRMWARE_REPORTS: usize = 8;
 #[cfg_attr(feature = "serde", derive(Serialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct DeviceInfo {
-    /// Platform device path, as hidapi reports it.
+    /// Platform device path, as the OS reports it.
     pub path: String,
     /// USB vendor id.
     pub vendor_id: u16,
@@ -243,83 +180,6 @@ impl KeyTracker {
     }
 }
 
-/// Enumerate every HID interface exposed by a supported Stream Dock.
-///
-/// Reuses the process-wide context and refreshes its device list, instead of
-/// building a second context: a cold start that calls [`warm_up`] and then
-/// enumerates would otherwise pay the platform initialization twice.
-///
-/// # Errors
-///
-/// Returns [`Error::Hid`] if the platform HID API cannot be initialized or
-/// the device list cannot be refreshed.
-pub fn enumerate_all() -> Result<Vec<DeviceInfo>> {
-    with_hid_context_mut(|api| {
-        api.refresh_devices()?;
-        Ok(api
-            .device_list()
-            .filter_map(|device| {
-                let model = Model::from_ids(device.vendor_id(), device.product_id())?;
-                Some(DeviceInfo {
-                    path: device.path().to_string_lossy().into_owned(),
-                    vendor_id: device.vendor_id(),
-                    product_id: device.product_id(),
-                    serial_number: device.serial_number().map(str::to_owned),
-                    manufacturer: device.manufacturer_string().map(str::to_owned),
-                    product: device.product_string().map(str::to_owned),
-                    release_number: device.release_number(),
-                    usage_page: device.usage_page(),
-                    usage: device.usage(),
-                    interface_number: device.interface_number(),
-                    model,
-                })
-            })
-            .collect())
-    })
-}
-
-/// Enumerate only the vendor-defined command interfaces.
-///
-/// # Errors
-///
-/// Propagates [`enumerate_all`]'s errors.
-pub fn enumerate() -> Result<Vec<DeviceInfo>> {
-    Ok(enumerate_all()?
-        .into_iter()
-        .filter(DeviceInfo::is_vendor_interface)
-        .collect())
-}
-
-/// The first supported vendor interface, or [`Error::NotFound`].
-///
-/// # Errors
-///
-/// Returns [`Error::NotFound`] when no device is attached, and
-/// [`enumerate`]'s errors otherwise.
-pub fn first_vendor_interface() -> Result<DeviceInfo> {
-    enumerate()?.into_iter().next().ok_or(Error::NotFound {
-        expected_vendor_id: VENDOR_ID,
-    })
-}
-
-/// Open the first supported device's vendor interface.
-///
-/// This enumerates once. [`StreamDockDevice::open`] does not enumerate, so
-/// this is the cheapest way to go from "no handle" to "handle".
-///
-/// Enumeration itself costs ~170 ms on Windows because the platform backend
-/// opens every HID interface on the machine before applying the VID filter.
-/// A caller that already knows the path should use
-/// [`StreamDockDevice::open_known`] instead.
-///
-/// # Errors
-///
-/// Returns [`Error::NotFound`] when no device is attached, or an error from
-/// [`StreamDockDevice::open`].
-pub fn open_first() -> Result<StreamDockDevice> {
-    StreamDockDevice::open(&first_vendor_interface()?)
-}
-
 /// A handle to a Stream Dock.
 ///
 /// HID reads block, so open a second handle with
@@ -398,24 +258,27 @@ fn frame_digest(image: &image::DynamicImage) -> u64 {
     hasher.finish()
 }
 
-/// USB metadata for a device whose interface was never enumerated.
-///
-/// Only the path and the model are known, so the identity fields are derived
-/// from the model rather than hardcoded: a second model would otherwise inherit
-/// this panel's ids.
-fn info_for_path(path: &str, model: Model) -> DeviceInfo {
-    DeviceInfo {
-        path: path.to_owned(),
-        vendor_id: model.vendor_id(),
-        product_id: model.product_id(),
-        serial_number: None,
-        manufacturer: None,
-        product: None,
-        release_number: 0,
-        usage_page: model.usage_page(),
-        usage: model.usage_id(),
-        interface_number: 0,
-        model,
+impl DeviceInfo {
+    /// USB metadata for a device whose interface was never enumerated.
+    ///
+    /// Only the path and the model are known, so the identity fields are derived
+    /// from the model rather than hardcoded: a second model would otherwise inherit
+    /// this panel's ids.
+    #[must_use]
+    pub fn for_model(path: &str, model: Model) -> Self {
+        DeviceInfo {
+            path: path.to_owned(),
+            vendor_id: model.vendor_id(),
+            product_id: model.product_id(),
+            serial_number: None,
+            manufacturer: None,
+            product: None,
+            release_number: 0,
+            usage_page: model.usage_page(),
+            usage: model.usage_id(),
+            interface_number: 0,
+            model,
+        }
     }
 }
 
@@ -424,64 +287,21 @@ impl StreamDockDevice {
     /// always comes from [`StreamDockDevice::open`].
     #[cfg(test)]
     fn with_transport(transport: Box<dyn Transport>, model: Model) -> Self {
+        Self::from_transport(transport, DeviceInfo::for_model("mock", model))
+    }
+
+    /// Build a handle over an open transport.
+    ///
+    /// The OS backend (`streamdock-hid`) calls this after it opens the
+    /// interface; tests call it with a synthetic transport.
+    #[must_use]
+    pub fn from_transport(transport: Box<dyn Transport>, info: DeviceInfo) -> Self {
         Self {
+            keys: Mutex::new(KeyTracker::new(info.model)),
             device: transport,
-            info: info_for_path("mock", model),
+            info,
             cache: Mutex::new(FrameCache::default()),
-            keys: Mutex::new(KeyTracker::new(model)),
         }
-    }
-
-    /// Open a handle for writing.
-    ///
-    /// Does not enumerate. The path is already known, and a full HID
-    /// enumeration costs ~180 ms on Windows because it opens every HID
-    /// interface on the machine. The first call in a process must still
-    /// initialize the hidapi context; every later call skips enumeration.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the path is not a valid C string, the device cannot be opened
-    /// (another process holds it, or it was unplugged), or blocking mode
-    /// cannot be enabled.
-    pub fn open(info: &DeviceInfo) -> Result<Self> {
-        with_hid_context(|api| {
-            let path = CString::new(info.path.as_bytes())?;
-            let device = api.open_path(&path)?;
-            device.set_blocking_mode(true)?;
-            Ok(Self {
-                device: Box::new(device),
-                info: info.clone(),
-                cache: Mutex::new(FrameCache::default()),
-                keys: Mutex::new(KeyTracker::new(info.model)),
-            })
-        })
-    }
-
-    /// Open a handle straight from a known device path, skipping enumeration.
-    ///
-    /// This is the fast recovery path: a reconnect can open in ~1 ms using the
-    /// path from the previous [`DeviceInfo`] instead of paying the ~170 ms
-    /// enumeration. The trade-off is that it does not verify the device is
-    /// still the same model; pass the `info` you already hold to
-    /// [`StreamDockDevice::open`] when that check matters.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the path is not a valid C string or the device cannot be
-    /// opened.
-    pub fn open_known(path: &str, model: Model) -> Result<Self> {
-        Self::open(&info_for_path(path, model))
-    }
-
-    /// Open a second handle to the same interface, suitable for a blocking
-    /// input reader thread.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`StreamDockDevice::open`].
-    pub fn open_reader(info: &DeviceInfo) -> Result<Self> {
-        Self::open(info)
     }
 
     /// The device this handle was opened from.
@@ -899,7 +719,7 @@ mod tests {
     use image::{DynamicImage, Rgb, RgbImage};
 
     use super::{
-        frame_digest, info_for_path, FrameCache, FrameKey, KeyTracker, StreamDockDevice, Transport,
+        frame_digest, DeviceInfo, FrameCache, FrameKey, KeyTracker, StreamDockDevice, Transport,
         MAX_CACHED_FRAMES,
     };
     use crate::protocol::{self, Report};
@@ -959,7 +779,7 @@ mod tests {
     }
 
     impl Transport for MockTransport {
-        fn write(&self, data: &[u8]) -> Result<usize, hidapi::HidError> {
+        fn write(&self, data: &[u8]) -> std::io::Result<usize> {
             let mut report = [0_u8; protocol::REPORT_SIZE];
             report.copy_from_slice(data);
             let mut state = self.state.lock().expect("test lock");
@@ -967,11 +787,7 @@ mod tests {
             Ok(state.short_write.unwrap_or(data.len()))
         }
 
-        fn read_timeout(
-            &self,
-            buffer: &mut [u8],
-            _timeout_ms: i32,
-        ) -> Result<usize, hidapi::HidError> {
+        fn read_timeout(&self, buffer: &mut [u8], _timeout_ms: i32) -> std::io::Result<usize> {
             let Some(report) = self.state.lock().expect("test lock").reads.pop_front() else {
                 return Ok(0);
             };
@@ -980,16 +796,12 @@ mod tests {
             Ok(length)
         }
 
-        fn get_feature_report(&self, _buffer: &mut [u8]) -> Result<usize, hidapi::HidError> {
-            Err(hidapi::HidError::HidApiError {
-                message: "no feature reports on this model".into(),
-            })
+        fn get_feature_report(&self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("no feature reports on this model"))
         }
 
-        fn get_input_report(&self, _buffer: &mut [u8]) -> Result<usize, hidapi::HidError> {
-            Err(hidapi::HidError::HidApiError {
-                message: "no input report".into(),
-            })
+        fn get_input_report(&self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("no input report"))
         }
     }
 
@@ -1355,8 +1167,8 @@ mod tests {
     }
 
     #[test]
-    fn info_for_path_derives_the_usb_ids_from_the_model() {
-        let info = info_for_path("/dev/hidraw0", MODEL_293SV3);
+    fn for_model_derives_the_usb_ids_from_the_model() {
+        let info = DeviceInfo::for_model("/dev/hidraw0", MODEL_293SV3);
         assert_eq!(info.vendor_id, MODEL_293SV3.vendor_id());
         assert_eq!(info.product_id, MODEL_293SV3.product_id());
         assert_eq!(info.usage_page, MODEL_293SV3.usage_page());

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/streamdock-core",
+    "crates/streamdock-hid",
     "crates/streamdock-probe",
     "crates/streamdock-actions",
     "crates/streamdock-widgets",

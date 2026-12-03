@@ -9,10 +9,8 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use streamdock_core::session::{ConnectionState, DeckEvent, DeckSession};
-use streamdock_core::{
-    device, image_util, protocol, Cell, DeviceInfo, Error, Model, StreamDockDevice,
-};
+use streamdock_core::{image_util, protocol, Cell, DeviceInfo, Error, Model, StreamDockDevice};
+use streamdock_hid::{ConnectionState, DeckEvent, DeckSession};
 
 /// How long the watch commands listen before returning.
 const WATCH_TIME: Duration = Duration::from_secs(90);
@@ -177,7 +175,7 @@ impl From<Error> for CliError {
 type CliResult = Result<(), CliError>;
 
 fn with_device<T>(action: impl FnOnce(&StreamDockDevice) -> Result<T, Error>) -> CliResult {
-    let device = StreamDockDevice::open(&device::first_vendor_interface()?)?;
+    let device = streamdock_hid::open(&streamdock_hid::first_vendor_interface()?)?;
     action(&device)?;
     Ok(())
 }
@@ -201,7 +199,7 @@ fn print_interface(info: &DeviceInfo) {
 }
 
 fn list_devices() -> CliResult {
-    let interfaces = device::enumerate_all()?;
+    let interfaces = streamdock_hid::enumerate_all()?;
     if interfaces.is_empty() {
         println!("No supported Stream Dock found (VID 6603, PID 1014).");
         return Ok(());
@@ -253,12 +251,12 @@ fn print_version() -> CliResult {
 }
 
 fn open_device() -> Result<StreamDockDevice, Error> {
-    let info = device::first_vendor_interface()?;
+    let info = streamdock_hid::first_vendor_interface()?;
     println!("Opening {} ({})", info.model.name(), info.path);
     println!("Product: {:?}", info.product);
     println!("Serial: {:?}", info.serial_number);
     println!("bcdDevice: {:04x}", info.release_number);
-    let handle = StreamDockDevice::open(&info)?;
+    let handle = streamdock_hid::open(&info)?;
     println!("Firmware: {:?}", handle.firmware_version());
     Ok(handle)
 }
@@ -621,14 +619,14 @@ fn bench() -> CliResult {
 
     // Discard one open: the hidapi context and the panel both pay a first-use
     // cost, and without this the first measured operation absorbs it.
-    let _ = device::open_first()?;
+    let _ = streamdock_hid::open_first()?;
 
     // Cold open: enumeration, handle, blocking mode.
     let mut opens = Vec::with_capacity(BENCH_SAMPLES);
     let mut info = None;
     for _ in 0..BENCH_SAMPLES {
         let started = Instant::now();
-        let opened = device::open_first()?;
+        let opened = streamdock_hid::open_first()?;
         opens.push(started.elapsed());
         info = Some(opened.info().clone());
     }
@@ -638,16 +636,16 @@ fn bench() -> CliResult {
 
     // Warm reopen: the path is already known, so this is the reconnect path.
     // Discard one, for the same reason.
-    let _ = StreamDockDevice::open_known(&info.path, info.model)?;
+    let _ = streamdock_hid::open_known(&info.path, info.model)?;
     let mut known = Vec::with_capacity(BENCH_SAMPLES);
     for _ in 0..BENCH_SAMPLES {
         let started = Instant::now();
-        let _ = StreamDockDevice::open_known(&info.path, info.model)?;
+        let _ = streamdock_hid::open_known(&info.path, info.model)?;
         known.push(started.elapsed());
     }
     print_timings("open_known() (no enumeration)", &known);
 
-    let deck = StreamDockDevice::open(&info)?;
+    let deck = streamdock_hid::open(&info)?;
 
     // Session open: wake, brightness, hello, clear.
     bench_op("begin_session(80)", || deck.begin_session(TEST_BRIGHTNESS))?;
@@ -820,21 +818,21 @@ fn startup() -> CliResult {
     // Split the cached open into "spin up hidapi" and "open the handle", so
     // the report shows whether the unavoidable init is the remaining cost.
     let init_started = Instant::now();
-    streamdock_core::device::warm_up()?;
+    streamdock_hid::warm_up()?;
     let init = init_started.elapsed();
 
     let find_started = Instant::now();
     let cached_open = cached_path
         .as_deref()
-        .and_then(|path| StreamDockDevice::open_known(path, streamdock_core::MODEL_293SV3).ok());
+        .and_then(|path| streamdock_hid::open_known(path, streamdock_core::MODEL_293SV3).ok());
     let used_cache = cached_open.is_some();
     let (deck, path) = if let Some(deck) = cached_open {
         let path = deck.info().path.clone();
         (deck, path)
     } else {
-        let info = device::first_vendor_interface()?;
+        let info = streamdock_hid::first_vendor_interface()?;
         let path = info.path.clone();
-        (StreamDockDevice::open(&info)?, path)
+        (streamdock_hid::open(&info)?, path)
     };
     let find = find_started.elapsed();
 

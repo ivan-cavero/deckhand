@@ -10,7 +10,8 @@ The desktop app is being rebuilt on top of them.
 
 ```
 crates/
-  streamdock-core/     the driver: protocol, model geometry, image pipeline
+  streamdock-core/     the driver: protocol, model geometry, image pipeline (no OS code)
+  streamdock-hid/      Windows HID backend (direct, no hidapi) and the background session
   streamdock-probe/    a CLI that exercises every driver command
 docs/protocol.md       the wire format, with what is and is not verified
 research/              vendor HID captures, firmware strings, extracted symbols
@@ -19,9 +20,9 @@ research/              vendor HID captures, firmware strings, extracted symbols
 ## Using the driver
 
 ```rust
-use streamdock_core::{device, image_util};
+use streamdock_core::image_util;
 
-let deck = device::open_first()?;
+let deck = streamdock_hid::open_first()?;
 deck.begin_session(80)?;                    // wake, brightness, hello, clear
 let card = image_util::test_card(deck.model(), 0)?;
 deck.set_key_image(0, &card)?;              // encodes and uploads one key
@@ -57,8 +58,21 @@ cargo run -p streamdock-probe -- bench       # open, session, key paint, shutdow
 `raw` exists for protocol work: it prints every input report, decoded or not,
 so an unmodelled message is visible instead of silently dropped.
 
+**The Windows backend no longer uses hidapi** (`crates/streamdock-hid`): it lists HID
+interface paths with the Configuration Manager and opens the matching ones with
+`CreateFileW`. Measured on the same deck, release build, `probe startup`:
+
+| | hidapi (tables below) | direct Win32 |
+|---|---|---|
+| find + open | 147 ms | 2.9 ms |
+| open, path remembered | 1.1 ms | 0.09 ms |
+| **process start until 18 keys are painted** | **410 ms first, 275 ms warm** | **24 ms first, 22 ms warm** |
+
+About 20 ms of the 22 is painting the 18 keys. The tables below were taken with
+hidapi and stay as the record of what that backend cost.
+
 `bench` measures the operations a user waits on against the real deck. Sample
-results on the 293SV3 (`8730DB78250F`):
+results on the 293SV3 (`8730DB78250F`), hidapi backend:
 
 | Operation | Median |
 |---|---|

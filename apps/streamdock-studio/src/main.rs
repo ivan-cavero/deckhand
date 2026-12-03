@@ -25,10 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use streamdock_core::session::DeckSession;
 use streamdock_core::{
-    device, image_util, protocol, DeckEvent, DeviceInfo, Error, InputEvent, Model, StreamDockDevice,
+    image_util, protocol, DeviceInfo, Error, InputEvent, Model, StreamDockDevice,
 };
+use streamdock_hid::{DeckEvent, DeckSession};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// How often the drain loop looks for key events. Human-paced input, so 80 ms
@@ -89,7 +89,7 @@ fn text(error: Error) -> String {
 /// Every supported HID interface currently attached.
 #[tauri::command]
 fn list_devices() -> Result<Vec<DeviceInfo>, String> {
-    device::enumerate_all().map_err(text)
+    streamdock_hid::enumerate_all().map_err(text)
 }
 
 /// Start a session over `path` and begin forwarding key events.
@@ -100,7 +100,7 @@ fn list_devices() -> Result<Vec<DeviceInfo>, String> {
 fn connect(app: AppHandle, path: String, session: State<'_, Shared>) -> Result<PanelView, String> {
     // Re-enumerate and match the path instead of trusting a model string from
     // the UI: the mirror must describe the device that is actually attached.
-    let info = device::enumerate_all()
+    let info = streamdock_hid::enumerate_all()
         .map_err(text)?
         .into_iter()
         .find(|device| device.path == path)

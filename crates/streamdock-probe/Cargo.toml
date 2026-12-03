@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 streamdock-core = { path = "../streamdock-core" }
+streamdock-hid = { path = "../streamdock-hid" }
 # The bench paints its own frames; the driver takes `DynamicImage` values.
 image.workspace = true
 

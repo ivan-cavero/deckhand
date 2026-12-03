@@ -14,7 +14,7 @@
 //! owned outright by the worker thread.
 //!
 //! The worker also watches the connection. A failed read or a failed heartbeat
-//! marks the session lost and starts reopening with [`StreamDockDevice::open_known`]
+//! marks the session lost and starts reopening with [`crate::open_known`]
 //! (~1 ms, reusing the path) and only falls back to enumeration when that fails.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,9 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::device::{self, DeviceInfo, InputEvent, StreamDockDevice};
-use crate::protocol::HEARTBEAT_INTERVAL;
-use crate::{Error, Result};
+use streamdock_core::protocol::HEARTBEAT_INTERVAL;
+use streamdock_core::{DeviceInfo, Error, InputEvent, Result, StreamDockDevice};
 
 /// Longest single blocking read the worker issues before checking the stop
 /// flag and the heartbeat timer. This bounds the join in [`DeckSession::stop`]
@@ -88,7 +87,7 @@ impl DeckSession {
     /// Returns [`Error::NotFound`] when no panel is attached, or an error from
     /// opening the handles or spawning the worker.
     pub fn open_first() -> Result<Self> {
-        let info = device::first_vendor_interface()?;
+        let info = crate::first_vendor_interface()?;
         Self::open(&info)
     }
 
@@ -106,9 +105,9 @@ impl DeckSession {
     /// Fails if either handle cannot be opened, the handshake cannot be written,
     /// or the worker cannot start.
     pub fn open(info: &DeviceInfo) -> Result<Self> {
-        let writer = StreamDockDevice::open(info)?;
-        writer.begin_session_preserving(crate::session::HANDSHAKE_BRIGHTNESS)?;
-        let reader = StreamDockDevice::open_reader(info)?;
+        let writer = crate::open(info)?;
+        writer.begin_session_preserving(HANDSHAKE_BRIGHTNESS)?;
+        let reader = crate::open_reader(info)?;
 
         let writer = Arc::new(Mutex::new(Some(writer)));
         let state = Arc::new(Mutex::new(ConnectionState::Connected));
@@ -279,9 +278,8 @@ fn recover(
 
         // Try the remembered path first: it is ~1 ms against ~170 ms for
         // enumeration, and it is the common case after a replug.
-        let reopened = StreamDockDevice::open_known(&info.path, info.model).or_else(|_| {
-            device::first_vendor_interface().and_then(|fresh| StreamDockDevice::open(&fresh))
-        });
+        let reopened = crate::open_known(&info.path, info.model)
+            .or_else(|_| crate::first_vendor_interface().and_then(|fresh| crate::open(&fresh)));
         let Ok(fresh) = reopened else {
             continue;
         };
@@ -297,7 +295,7 @@ fn recover(
             continue;
         }
 
-        let Ok(fresh_reader) = StreamDockDevice::open_reader(info) else {
+        let Ok(fresh_reader) = crate::open_reader(info) else {
             continue;
         };
 

@@ -18,11 +18,12 @@
 //!
 //! # Example
 //!
-//! ```no_run
-//! use streamdock_core::{device, image_util};
+//! ```ignore
+//! // Opening a panel is the job of `streamdock-hid`.
+//! use streamdock_core::image_util;
 //!
 //! # fn main() -> Result<(), streamdock_core::Error> {
-//! let deck = device::open_first()?;
+//! let deck = streamdock_hid::open_first()?;
 //! deck.begin_session(80)?;              // wake, brightness, hello, clear
 //!
 //! let card = image_util::test_card(deck.model(), 0)?;
@@ -39,15 +40,13 @@ pub mod device;
 pub mod image_util;
 pub mod model;
 pub mod protocol;
-pub mod session;
 
-pub use device::{DeviceInfo, InputEvent, KeyTracker, StreamDockDevice};
+pub use device::{DeviceInfo, InputEvent, KeyTracker, StreamDockDevice, Transport};
 pub use model::{Cell, Model, PanelSize, Position, MODEL_293SV3};
 pub use protocol::{
     KeyInput, LogoKind, Report, HEARTBEAT_INTERVAL, MAX_JPEG_BYTES, PACKET_SIZE, REPORT_ID,
     REPORT_SIZE,
 };
-pub use session::{ConnectionState, DeckEvent, DeckSession};
 
 /// Errors returned by the driver.
 ///
@@ -58,7 +57,7 @@ pub use session::{ConnectionState, DeckEvent, DeckSession};
 pub enum Error {
     /// The HID backend failed. The device handle is no longer trustworthy.
     #[error("hid error: {0}")]
-    Hid(#[from] hidapi::HidError),
+    Hid(#[from] std::io::Error),
 
     /// No supported Stream Dock is attached.
     #[error("no supported Stream Dock device found (vid {expected_vendor_id:04x})")]
@@ -100,14 +99,6 @@ pub enum Error {
         /// Bytes the report consists of.
         expected: usize,
     },
-
-    /// A device path could not be turned into a C string.
-    #[error("hid path contains a nul byte: {0}")]
-    InvalidPath(#[from] std::ffi::NulError),
-
-    /// The process-wide hidapi context mutex was poisoned by a panic.
-    #[error("the shared hidapi context is poisoned; restart the process")]
-    HidContextPoisoned,
 
     /// A parallel encoder thread panicked, so the batch cannot be completed.
     #[error("an encoder thread panicked while encoding a batch")]

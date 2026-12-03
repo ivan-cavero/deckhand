@@ -3192,10 +3192,18 @@ name = "streamdock-core"
 version = "0.1.0"
 dependencies = [
  "criterion",
- "hidapi",
  "image",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "streamdock-hid"
+version = "0.1.0"
+dependencies = [
+ "hidapi",
+ "streamdock-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3204,6 +3212,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "streamdock-core",
+ "streamdock-hid",
 ]
 
 [[package]]
@@ -3215,6 +3224,7 @@ dependencies = [
  "serde_json",
  "streamdock-actions",
  "streamdock-core",
+ "streamdock-hid",
  "streamdock-widgets",
  "tauri",
  "tauri-build",
