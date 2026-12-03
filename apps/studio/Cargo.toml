@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Native Stream Dock Studio window"
 
 [[bin]]
@@ -22,11 +23,21 @@ streamdock-model = { path = "../../crates/streamdock-model" }
 streamdock-core = { path = "../../crates/streamdock-core" }
 winit = "0.30"
 softbuffer = "0.4"
-tiny-skia = "0.11"
+tiny-skia = "0.12"
 fontdue = "0.9"
 # SVG only: no text engine, no raster-image decoding, so the binary stays small.
-resvg = { version = "0.45", default-features = false }
+resvg = { version = "0.50", default-features = false }
 tray-icon = "0.24.2"
 
 [build-dependencies]
 embed-resource = "3"
+
+# The window is drawing code: colours as hex literals and short coordinate names are the
+# norm there, so it keeps the default clippy set instead of the workspace's pedantic one.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

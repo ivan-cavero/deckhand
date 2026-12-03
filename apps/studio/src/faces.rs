@@ -121,6 +121,7 @@ fn lin(x0: f32, y0: f32, x1: f32, y1: f32, list: &[(f32, u32, f32)]) -> Shader<'
 fn rad(cx: f32, cy: f32, r: f32, list: &[(f32, u32, f32)]) -> Shader<'static> {
     RadialGradient::new(
         Point::from_xy(cx, cy),
+        0.0,
         Point::from_xy(cx, cy),
         r.max(0.5),
         stops(list),
@@ -213,11 +214,8 @@ fn tinted(src: &Pixmap, color: u32, alpha: f32) -> Pixmap {
     let mut out = Pixmap::new(src.width(), src.height())
         .unwrap_or_else(|| Pixmap::new(1, 1).unwrap_or_else(|| unreachable!()));
     let (r, g, b) = (chan(color, 16), chan(color, 8), chan(color, 0));
-    for (o, i) in out
-        .data_mut()
-        .chunks_exact_mut(4)
-        .zip(src.data().chunks_exact(4))
-    {
+    let (src_px, _) = src.data().as_chunks::<4>();
+    for (o, i) in out.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
         let a = f32::from(i[3]) / 255.0 * alpha;
         o[0] = (r * a) as u8;
         o[1] = (g * a) as u8;
@@ -276,7 +274,7 @@ fn blur(pm: &mut Pixmap, r: usize) {
 /// Add deterministic grain to every opaque pixel.
 fn grain(pm: &mut Pixmap, amp: f32, seed: u32) {
     let w = pm.width();
-    for (i, px) in pm.data_mut().chunks_exact_mut(4).enumerate() {
+    for (i, px) in pm.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if px[3] != 255 {
             continue;
         }

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Driver for Mirabox / HotSpot Stream Dock 293SV3 HID panels"
 
 [features]

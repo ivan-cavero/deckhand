@@ -409,9 +409,9 @@ fn longest_ascii_run(bytes: &[u8]) -> Option<String> {
 /// Returns the input unchanged when the buffer does not look like UTF-16LE, so
 /// [`longest_ascii_run`] can be applied to both shapes.
 fn decode_utf16le(bytes: &[u8]) -> Vec<u8> {
-    let pairs = bytes.chunks_exact(2);
+    let (pairs, _) = bytes.as_chunks::<2>();
     let looks_utf16 = pairs
-        .clone()
+        .iter()
         .take(16)
         .filter(|p| p[0] != 0 && p[1] == 0)
         .count()
@@ -419,8 +419,8 @@ fn decode_utf16le(bytes: &[u8]) -> Vec<u8> {
     if !looks_utf16 {
         return bytes.to_vec();
     }
-    bytes
-        .chunks_exact(2)
+    pairs
+        .iter()
         // A non-ASCII pair becomes a NUL, not `?`: `?` is printable, so it
         // would merge adjacent runs and let a decoded string swallow the
         // ASCII text next to it.

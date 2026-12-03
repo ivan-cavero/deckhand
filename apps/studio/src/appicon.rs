@@ -217,6 +217,7 @@ mod generate {
                         let (cx, cy, rr) = (x + l.w / 2.0, y + l.h / 2.0, l.w * 1.05);
                         let shader = RadialGradient::new(
                             Point::from_xy(cx, cy),
+                            0.0,
                             Point::from_xy(cx, cy),
                             rr,
                             vec![

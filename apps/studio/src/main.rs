@@ -157,7 +157,7 @@ impl App {
         let Ok(mut buffer) = surface.buffer_mut() else {
             return;
         };
-        for (dst, src) in buffer.iter_mut().zip(pixels.chunks_exact(4)) {
+        for (dst, src) in buffer.iter_mut().zip(pixels.as_chunks::<4>().0) {
             *dst = (u32::from(src[0]) << 16) | (u32::from(src[1]) << 8) | u32::from(src[2]);
         }
         window.pre_present_notify();

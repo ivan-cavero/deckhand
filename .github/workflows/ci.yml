@@ -14,7 +14,7 @@ jobs:
     name: fmt / clippy / test / doc
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -45,7 +45,7 @@ jobs:
     name: MSRV
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Keep in sync with `rust-version` in Cargo.toml. `image` 0.25 requires
       # 1.88, so the workspace cannot claim anything lower.
       - uses: dtolnay/rust-toolchain@1.88

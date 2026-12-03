@@ -14,7 +14,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # `image` 0.25 requires 1.88, so that is the real floor for this workspace.
 rust-version = "1.88"
@@ -29,7 +29,7 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 # Only `cargo bench` needs criterion; the default features pull in plotting
 # and a thread pool this workspace has no use for.
-criterion = { version = "0.7", default-features = false, features = [
+criterion = { version = "0.8", default-features = false, features = [
     "cargo_bench_support",
 ] }
 
@@ -55,6 +55,8 @@ dbg_macro = "deny"
 # marked with a narrow `#[expect]` next to the code that relies on them.
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+# `assert!(x.is_empty())` reads better in tests than comparing with an empty array.
+assert_is_empty = "allow"
 
 [profile.release]
 lto = "thin"

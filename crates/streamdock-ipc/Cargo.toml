@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Messages and local-socket plumbing between the Stream Dock daemon and its UI"
 
 [dependencies]

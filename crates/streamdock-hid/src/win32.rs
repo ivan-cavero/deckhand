@@ -111,7 +111,7 @@ fn create(path: &str, access: u32, flags: u32) -> io::Result<Owned> {
 fn caps(handle: HANDLE) -> Option<HIDP_CAPS> {
     let mut preparsed = 0_isize;
     // SAFETY: `preparsed` is a valid out pointer; it is freed below on success.
-    if !unsafe { HidD_GetPreparsedData(handle, &raw mut preparsed) } {
+    if unsafe { HidD_GetPreparsedData(handle, &raw mut preparsed) } == 0 {
         return None;
     }
     // SAFETY: an all-zero `HIDP_CAPS` is a valid value for the out parameter.
@@ -125,12 +125,12 @@ fn caps(handle: HANDLE) -> Option<HIDP_CAPS> {
 
 fn hid_string(
     handle: HANDLE,
-    read: unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> bool,
+    read: unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> u8,
 ) -> Option<String> {
     let mut buffer = [0_u16; 256];
     // SAFETY: the buffer is 512 bytes and the length passed is 512.
     let ok = unsafe { read(handle, buffer.as_mut_ptr().cast(), 512) };
-    if !ok {
+    if ok == 0 {
         return None;
     }
     let end = buffer
@@ -220,7 +220,7 @@ pub(crate) fn enumerate_all() -> Result<Vec<DeviceInfo>> {
             VersionNumber: 0,
         };
         // SAFETY: `attributes.Size` is set and the pointer is to a live local.
-        let release_number = if unsafe { HidD_GetAttributes(handle.0, &raw mut attributes) } {
+        let release_number = if unsafe { HidD_GetAttributes(handle.0, &raw mut attributes) } != 0 {
             attributes.VersionNumber
         } else {
             0
