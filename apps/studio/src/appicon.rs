@@ -25,6 +25,17 @@ pub fn window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
+/// The notification-area picture: the same icon at 32 px, as RGBA.
+#[must_use]
+pub fn tray_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory_with_format(PNG_256, image::ImageFormat::Png).ok()?;
+    let small = img
+        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    let (w, h) = small.dimensions();
+    Some((small.into_raw(), w, h))
+}
+
 #[cfg(test)]
 mod generate {
     use tiny_skia::{

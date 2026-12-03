@@ -2830,7 +2830,12 @@ impl Ui {
         let (w, h) = (self.w, self.h);
         c.fill(0.0, 0.0, w, h, 0.0, rgba(0x000000, 0.5));
         self.hits.push((Rect::new(0.0, 0.0, w, h), Hit::Inert));
-        let (bw, bh) = (520.0_f32.min(w - 48.0), 340.0);
+        let tall = if matches!(self.modal, Some(Modal::Settings)) {
+            420.0
+        } else {
+            340.0
+        };
+        let (bw, bh) = (520.0_f32.min(w - 48.0), tall);
         let (bx, by) = ((w - bw) / 2.0, (h - bh) / 2.0);
         c.fill(bx, by, bw, bh, 14.0, rgb(t.raised));
         c.stroke(bx, by, bw, bh, 14.0, 2.0, rgb(t.red));
@@ -2944,10 +2949,16 @@ impl Ui {
                         Hit::AutoService,
                     ),
                     (
-                        "Open this window when I sign in",
-                        "Also shows the editor at start-up.",
+                        "Keep it in the tray when I sign in",
+                        "Starts hidden by the clock. Click its icon to open the editor.",
                         self.auto_window,
                         Hit::AutoWindow,
+                    ),
+                    (
+                        "Closing the window keeps it running",
+                        "The X hides it in the tray. Off: the X quits the editor.",
+                        self.close_to_tray,
+                        Hit::CloseBehaviour,
                     ),
                 ];
                 for (i, (title, sub, on, hit)) in rows.into_iter().enumerate() {
@@ -2976,18 +2987,18 @@ impl Ui {
                     UI,
                     "Your profiles are saved in",
                     bx + 28.0,
-                    by + 226.0,
+                    by + 290.0,
                     12.0,
                     rgb(t.ink3),
                 );
                 let dir = crate::assets::config_dir().display().to_string();
                 let shown = c.fit(MONO, &dir, 11.5, bw - 56.0);
-                c.text(MONO, &shown, bx + 28.0, by + 245.0, 11.5, rgb(t.blue));
+                c.text(MONO, &shown, bx + 28.0, by + 309.0, 11.5, rgb(t.blue));
                 self.button(
                     c,
                     t,
                     bx + 28.0,
-                    by + 282.0,
+                    by + 362.0,
                     "Open folder",
                     Some("folder-open"),
                     Hit::OpenConfig,
@@ -2997,7 +3008,7 @@ impl Ui {
                     c,
                     t,
                     bx + bw - 28.0 - 90.0,
-                    by + 282.0,
+                    by + 362.0,
                     "Close",
                     None,
                     Hit::ModalCancel,

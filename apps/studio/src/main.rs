@@ -19,6 +19,7 @@ mod icons;
 mod keys;
 mod net;
 mod presets;
+mod single;
 mod ui;
 
 use std::num::NonZeroU32;
@@ -45,6 +46,15 @@ const EDGE: f64 = 6.0;
 pub enum UserEvent {
     Net(NetMsg),
     Picked(PickFor, Vec<PathBuf>),
+    Tray(Tray),
+}
+
+/// What the notification-area icon asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tray {
+    Open,
+    Quit,
+    QuitAndStop,
 }
 
 struct App {
@@ -63,6 +73,10 @@ struct App {
     last_bar_click: Option<Instant>,
     drawn_phase: bool,
     saved: settings::UiSettings,
+    /// Kept alive for as long as the program runs; dropping it removes the icon.
+    tray: Option<tray_icon::TrayIcon>,
+    hidden: bool,
+    background: bool,
 }
 
 impl App {
@@ -86,6 +100,30 @@ impl App {
             (_, _, _, true) => ResizeDirection::South,
             _ => return None,
         })
+    }
+
+    /// The X: hide in the tray when that is the choice and the tray icon exists, otherwise quit.
+    fn close(&mut self, el: &ActiveEventLoop) {
+        let s = self.ui.settings();
+        self.save(&s);
+        if self.ui.close_to_tray && self.tray.is_some() {
+            self.hidden = true;
+            if let Some(window) = &self.window {
+                window.set_visible(false);
+            }
+        } else {
+            el.exit();
+        }
+    }
+
+    fn show(&mut self) {
+        self.hidden = false;
+        if let Some(window) = &self.window {
+            window.set_visible(true);
+            window.set_minimized(false);
+            window.focus_window();
+        }
+        self.dirty();
     }
 
     fn phase(&self) -> bool {
@@ -140,6 +178,9 @@ impl App {
     }
 
     fn dirty(&self) {
+        if self.hidden {
+            return;
+        }
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -199,11 +240,7 @@ impl App {
                     let s = self.ui.settings();
                     self.save(&s);
                 }
-                Some(WinCmd::Close) => {
-                    let s = self.ui.settings();
-                    self.save(&s);
-                    el.exit();
-                }
+                Some(WinCmd::Close) => self.close(el),
                 Some(WinCmd::Drag) => {
                     let again = self
                         .last_bar_click
@@ -274,6 +311,52 @@ impl App {
     }
 }
 
+/// The notification-area icon: click to open, right-click for the menu.
+fn make_tray(proxy: EventLoopProxy<UserEvent>) -> Option<tray_icon::TrayIcon> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let (rgba, w, h) = appicon::tray_rgba()?;
+    let icon = tray_icon::Icon::from_rgba(rgba, w, h).ok()?;
+    let open = MenuItem::new("Open Stream Dock Studio", true, None);
+    let quit = MenuItem::new("Quit (the deck keeps working)", true, None);
+    let stop = MenuItem::new("Quit and stop the deck service", true, None);
+    let menu = Menu::new();
+    menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit, &stop])
+        .ok()?;
+    let (open_id, quit_id, stop_id) = (open.id().clone(), quit.id().clone(), stop.id().clone());
+    let menu_proxy = proxy.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let action = if event.id == open_id {
+            Tray::Open
+        } else if event.id == quit_id {
+            Tray::Quit
+        } else if event.id == stop_id {
+            Tray::QuitAndStop
+        } else {
+            return;
+        };
+        let _ = menu_proxy.send_event(UserEvent::Tray(action));
+    }));
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            let _ = proxy.send_event(UserEvent::Tray(Tray::Open));
+        }
+    }));
+    TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("Stream Dock Studio")
+        .with_icon(icon)
+        .build()
+        .ok()
+}
+
 /// Ask for a file on a thread of its own: the dialog blocks, the window must not.
 fn pick(purpose: PickFor, proxy: EventLoopProxy<UserEvent>) {
     std::thread::spawn(move || {
@@ -308,10 +391,26 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Net(message) => self.ui.on_net(message),
             UserEvent::Picked(purpose, files) => self.ui.picked(purpose, files),
+            UserEvent::Tray(Tray::Open) => self.show(),
+            UserEvent::Tray(Tray::Quit) => {
+                let s = self.ui.settings();
+                self.save(&s);
+                el.exit();
+                return;
+            }
+            UserEvent::Tray(Tray::QuitAndStop) => {
+                let s = self.ui.settings();
+                self.save(&s);
+                self.net.send(streamdock_ipc::Request::Shutdown);
+                // Give the request a moment to leave before the process ends.
+                std::thread::sleep(Duration::from_millis(250));
+                el.exit();
+                return;
+            }
         }
         self.run_cmds();
         self.dirty();
@@ -344,6 +443,7 @@ impl ApplicationHandler<UserEvent> for App {
                 f64::from(s.height.max(760.0)),
             ))
             .with_min_inner_size(LogicalSize::new(1100.0, 760.0))
+            .with_visible(!self.background)
             .with_maximized(s.maximized);
         let Ok(window) = el.create_window(attrs) else {
             el.exit();
@@ -355,6 +455,15 @@ impl ApplicationHandler<UserEvent> for App {
             self.surface = softbuffer::Surface::new(&context, window.clone()).ok();
         }
         self.window = Some(window);
+        self.tray = make_tray(self.proxy.clone());
+        if self.background {
+            if self.tray.is_some() {
+                self.hidden = true;
+            } else if let Some(window) = &self.window {
+                // No tray icon to find it by: show the window rather than run invisibly.
+                window.set_visible(true);
+            }
+        }
         self.dirty();
     }
 
@@ -364,11 +473,7 @@ impl ApplicationHandler<UserEvent> for App {
             eprintln!("event {}", text.chars().take(48).collect::<String>());
         }
         match event {
-            WindowEvent::CloseRequested => {
-                let s = self.ui.settings();
-                self.save(&s);
-                el.exit();
-            }
+            WindowEvent::CloseRequested => self.close(el),
             WindowEvent::Resized(_) => {
                 if let Some(window) = &self.window {
                     self.ui.maximized = window.is_maximized();
@@ -462,6 +567,7 @@ struct Options {
     maximized: bool,
     demo: bool,
     install: Option<String>,
+    background: bool,
 }
 
 fn parse() -> Options {
@@ -482,6 +588,7 @@ fn parse() -> Options {
         maximized: false,
         demo: false,
         install: None,
+        background: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -513,6 +620,7 @@ fn parse() -> Options {
                     "--timing" => o.timing = true,
                     "--maximized" => o.maximized = true,
                     "--demo" => o.demo = true,
+                    "--background" => o.background = true,
                     _ => {}
                 }
             }
@@ -574,6 +682,14 @@ fn main() {
         return;
     };
     let proxy = el.create_proxy();
+    if !single::claim(proxy.clone()) {
+        return;
+    }
+    // First run: have the deck come up with the PC. Offered once; the Settings switch undoes it.
+    if !saved.setup_done && autostart::set(autostart::Entry::Service, true).is_ok() {
+        saved.setup_done = true;
+        let _ = settings::save(&assets::config_dir(), &saved);
+    }
     let net = net::start(proxy.clone());
     let ui = Ui::new(saved.width, saved.height, &saved);
     let mut app = App {
@@ -592,6 +708,9 @@ fn main() {
         last_bar_click: None,
         drawn_phase: true,
         saved,
+        tray: None,
+        hidden: false,
+        background: o.background,
     };
     let _ = el.run_app(&mut app);
 }

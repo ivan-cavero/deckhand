@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 const FILE: &str = "ui.json";
 
 /// Window and appearance settings.
+#[allow(clippy::struct_excessive_bools)] // independent on/off choices, not a state machine
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
@@ -20,6 +21,10 @@ pub struct UiSettings {
     pub maximized: bool,
     /// Icon pack last used in the picker.
     pub pack: usize,
+    /// The window's X hides it in the tray instead of quitting.
+    pub close_to_tray: bool,
+    /// First-run set-up (start-up at sign-in) has been offered once.
+    pub setup_done: bool,
 }
 
 impl Default for UiSettings {
@@ -30,6 +35,8 @@ impl Default for UiSettings {
             height: 860.0,
             maximized: false,
             pack: 0,
+            close_to_tray: true,
+            setup_done: false,
         }
     }
 }
@@ -76,6 +83,8 @@ mod tests {
             height: 800.0,
             maximized: true,
             pack: 2,
+            close_to_tray: false,
+            setup_done: true,
         };
         save(&dir, &wanted).expect("save");
         assert_eq!(load(&dir), wanted);

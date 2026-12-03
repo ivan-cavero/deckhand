@@ -88,6 +88,7 @@ pub(crate) enum Hit {
     Settings,
     AutoService,
     AutoWindow,
+    CloseBehaviour,
     OpenConfig,
     PaletteItem(usize),
     Scrim,
@@ -270,6 +271,10 @@ pub struct Ui {
     /// Start-up entries as last read from Windows (refreshed when Settings opens).
     pub(crate) auto_service: bool,
     pub(crate) auto_window: bool,
+    /// The X hides the window in the tray instead of quitting.
+    pub(crate) close_to_tray: bool,
+    /// First-run set-up was done; kept so saving settings does not forget it.
+    pub(crate) setup_done: bool,
     pub(crate) content_h: f32,
     pub(crate) mine: Vec<PathBuf>,
     pub(crate) thumbs: HashMap<String, Option<Pixmap>>,
@@ -318,6 +323,8 @@ impl Ui {
             scroll: 0.0,
             auto_service: false,
             auto_window: false,
+            close_to_tray: settings.close_to_tray,
+            setup_done: settings.setup_done,
             content_h: 0.0,
             mine: Vec::new(),
             thumbs: HashMap::new(),
@@ -398,6 +405,8 @@ impl Ui {
             height: self.h,
             maximized: self.maximized,
             pack: self.pack,
+            close_to_tray: self.close_to_tray,
+            setup_done: self.setup_done,
         }
     }
 
@@ -1117,6 +1126,10 @@ impl Ui {
                     Ok(()) => self.auto_window = want,
                     Err(message) => self.toast = Some(message),
                 }
+            }
+            Hit::CloseBehaviour => {
+                self.close_to_tray = !self.close_to_tray;
+                self.save_settings();
             }
             Hit::OpenConfig => {
                 let _ = std::process::Command::new("explorer")
