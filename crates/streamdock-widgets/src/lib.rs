@@ -4,19 +4,23 @@
 //! without hardware. The caller hands the result to
 //! `streamdock_core::image_util::encode_for_device` like any other image.
 //!
-//! The font is a 5x7 bitmap covering printable ASCII. A bitmap keeps the crate
-//! dependency-free (no font files, no text shaping) and is enough for the
-//! labels a key shows: a time, a date, a short word.
+//! Text is drawn with the embedded `Barlow SemiBold` (OFL 1.1), anti-aliased, and always
+//! shrunk to fit inside the key with a margin, so nothing touches the edge.
 
 #![forbid(unsafe_code)]
+// Pixel maths on a 95 px canvas: these casts are exact in range.
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::needless_range_loop,
+    clippy::expect_used
+)]
 
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
-
-/// Width of one glyph cell, including the one-column spacing.
-const CELL_WIDTH: u32 = 6;
-/// Height of one glyph.
-const GLYPH_HEIGHT: u32 = 7;
+use std::sync::OnceLock;
 
 /// What a widget shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +56,19 @@ impl Default for Style {
     }
 }
 
+const FONT_BYTES: &[u8] = include_bytes!("../assets/Barlow-SemiBold.ttf");
+
+fn font() -> &'static fontdue::Font {
+    static FONT: OnceLock<fontdue::Font> = OnceLock::new();
+    FONT.get_or_init(|| {
+        fontdue::Font::from_bytes(FONT_BYTES, fontdue::FontSettings::default())
+            .expect("the embedded font is valid")
+    })
+}
+
+/// Fraction of the key a line of text may span.
+const FILL: f32 = 0.84;
+
 /// Render a widget into a square image of `size` pixels.
 ///
 /// # Errors
@@ -63,116 +80,102 @@ pub fn render(widget: &Widget, size: u32, style: &Style) -> Result<RgbImage, Str
         return Err("widget size must be non-zero".to_owned());
     }
     let mut canvas = RgbImage::from_pixel(size, size, Rgb(style.background));
+    let k = size as f32;
     match widget {
         Widget::Clock { hhmm, seconds } => {
-            draw_clock(&mut canvas, hhmm, seconds.as_deref(), style);
+            let top = if seconds.is_some() { 0.44 } else { 0.5 };
+            draw_line(
+                &mut canvas,
+                hhmm,
+                k * 0.5,
+                k * top,
+                k * 0.5,
+                style.foreground,
+            );
+            if let Some(seconds) = seconds {
+                draw_line(
+                    &mut canvas,
+                    seconds,
+                    k * 0.5,
+                    k * 0.72,
+                    k * 0.22,
+                    style.accent,
+                );
+            }
         }
         Widget::Date { text } => {
-            draw_lines(
+            draw_line(
                 &mut canvas,
-                std::slice::from_ref(text),
-                size / 9,
+                text,
+                k * 0.5,
+                k * 0.5,
+                k * 0.36,
                 style.foreground,
             );
         }
         Widget::Text { lines } => {
             // At most three lines fit; a fourth would overlap the border.
             let lines = &lines[..lines.len().min(3)];
-            draw_lines(&mut canvas, lines, size / 10, style.foreground);
+            let pitch = k * 0.27;
+            let first = k * 0.5 - pitch * (lines.len() as f32 - 1.0) / 2.0;
+            for (i, line) in lines.iter().enumerate() {
+                draw_line(
+                    &mut canvas,
+                    line,
+                    k * 0.5,
+                    first + pitch * i as f32,
+                    k * 0.24,
+                    style.foreground,
+                );
+            }
         }
     }
     Ok(canvas)
 }
 
-fn draw_clock(canvas: &mut RgbImage, hhmm: &str, seconds: Option<&str>, style: &Style) {
-    let size = canvas.width();
-    // The time is the hero: fill most of the key with it.
-    let scale = (size / 26).max(1);
-    let width = text_width(hhmm, scale);
-    let x = size.saturating_sub(width) / 2;
-    let y = size.saturating_sub(GLYPH_HEIGHT * scale) / 2;
-    draw_text(canvas, hhmm, x, y, scale, style.foreground);
+/// Advance width of `text` at `px`; characters the font lacks leave a gap.
+fn width_of(text: &str, px: f32) -> f32 {
+    let font = font();
+    text.chars()
+        .map(|c| font.metrics(c, px).advance_width)
+        .sum()
+}
 
-    if let Some(seconds) = seconds {
-        let small = (size / 34).max(1);
-        let width = text_width(seconds, small);
-        let x = size.saturating_sub(width) / 2;
-        let y = y + GLYPH_HEIGHT * scale + small * 3;
-        draw_text(canvas, seconds, x, y, small, style.accent);
+/// Draw one line centred on (`cx`, `cy`), shrunk until it fits `FILL` of the key.
+fn draw_line(canvas: &mut RgbImage, text: &str, cx: f32, cy: f32, wanted: f32, color: [u8; 3]) {
+    let font = font();
+    let size = canvas.width() as f32;
+    let mut px = wanted.max(4.0);
+    let width = width_of(text, px);
+    if width > size * FILL {
+        px = (px * size * FILL / width).max(4.0);
     }
-}
-
-fn draw_lines(canvas: &mut RgbImage, lines: &[String], scale: u32, color: [u8; 3]) {
-    let scale = scale.max(1);
-    let size = canvas.width();
-    let line_height = GLYPH_HEIGHT * scale + scale * 2;
-    let total = line_height.saturating_mul(u32::try_from(lines.len()).unwrap_or(u32::MAX));
-    let mut y = size.saturating_sub(total) / 2;
-
-    for line in lines {
-        let width = text_width(line, scale);
-        if width > size {
-            // A line wider than the key is clipped rather than shrunk: scaling
-            // down per line would make a long label illegible anyway.
-            let x = 0;
-            draw_text(canvas, line, x, y, scale, color);
-        } else {
-            draw_text(canvas, line, (size - width) / 2, y, scale, color);
-        }
-        y += line_height;
-    }
-}
-
-/// Width of `text` in pixels at `scale`.
-fn text_width(text: &str, scale: u32) -> u32 {
-    let count = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
-    count.saturating_mul(CELL_WIDTH * scale)
-}
-
-fn draw_text(canvas: &mut RgbImage, text: &str, x: u32, y: u32, scale: u32, color: [u8; 3]) {
-    let mut cursor = x;
-    for character in text.chars() {
-        if let Some(glyph) = glyph(character) {
-            for (row, bits) in glyph.iter().enumerate() {
-                for column in 0..5_u32 {
-                    if bits & (1 << (4 - column)) != 0 {
-                        fill(
-                            canvas,
-                            cursor + column * scale,
-                            y + u32::try_from(row).unwrap_or(0) * scale,
-                            scale,
-                            scale,
-                            color,
-                        );
+    let width = width_of(text, px);
+    // Cap height of Barlow is about 0.7 em: centre the capitals on `cy`.
+    let baseline = cy + px * 0.35;
+    let mut x = cx - width / 2.0;
+    for c in text.chars() {
+        let (m, coverage) = font.rasterize(c, px);
+        let left = (x + m.xmin as f32).round() as i32;
+        let top = (baseline - m.height as f32 - m.ymin as f32).round() as i32;
+        for row in 0..m.height {
+            for col in 0..m.width {
+                let a = u32::from(coverage[row * m.width + col]);
+                let (px_x, px_y) = (left + col as i32, top + row as i32);
+                if a == 0 || px_x < 0 || px_y < 0 {
+                    continue;
+                }
+                if let Some(p) = canvas.get_pixel_mut_checked(px_x as u32, px_y as u32) {
+                    for ch in 0..3 {
+                        let (old, new) = (u32::from(p.0[ch]), u32::from(color[ch]));
+                        p.0[ch] = ((old * (255 - a) + new * a) / 255) as u8;
                     }
                 }
             }
         }
-        cursor = cursor.saturating_add(CELL_WIDTH * scale);
+        x += m.advance_width;
     }
 }
-
-fn fill(image: &mut RgbImage, x: u32, y: u32, width: u32, height: u32, color: [u8; 3]) {
-    let right = x.saturating_add(width).min(image.width());
-    let bottom = y.saturating_add(height).min(image.height());
-    for py in y..bottom {
-        for px in x..right {
-            image.put_pixel(px, py, Rgb(color));
-        }
-    }
-}
-
-/// Glyph for a printable ASCII character, 5 columns wide, 7 rows tall.
-///
-/// Unknown characters draw nothing, so a missing glyph leaves a gap instead of
-/// a wrong symbol.
-fn glyph(character: char) -> Option<[u8; 7]> {
-    let code = u32::from(character);
-    let index = usize::try_from(code).ok()?.checked_sub(0x20)?;
-    FONT.get(index).copied().flatten()
-}
-
-include!("font.rs");
 
 #[cfg(test)]
 mod tests {
@@ -191,18 +194,15 @@ mod tests {
         )
         .expect("renders");
         assert_eq!(image.dimensions(), (95, 95));
-        let lit = image
-            .pixels()
-            .filter(|pixel| pixel.0 == style.foreground)
-            .count();
-        assert!(lit > 60, "the digits must actually draw, got {lit} px");
+        let lit = image.pixels().filter(|pixel| pixel.0[0] > 120).count();
+        assert!(lit > 150, "the digits must actually draw, got {lit} px");
 
         // Symmetric about the vertical axis: the text is centred, so the
         // leftmost and rightmost lit columns must be roughly equidistant.
         let mut left = image.width();
         let mut right = 0;
         for (x, _y, pixel) in image.enumerate_pixels() {
-            if pixel.0 == style.foreground {
+            if pixel.0[0] > 120 {
                 left = left.min(x);
                 right = right.max(x);
             }
@@ -210,7 +210,7 @@ mod tests {
         let leading = left;
         let trailing = image.width() - 1 - right;
         assert!(
-            leading.abs_diff(trailing) <= 2,
+            leading.abs_diff(trailing) <= 3,
             "not centred: leading {leading}, trailing {trailing}"
         );
     }
@@ -231,11 +231,37 @@ mod tests {
             &style,
         )
         .expect("renders");
-        let lit = image
-            .pixels()
-            .filter(|pixel| pixel.0 == style.foreground)
-            .count();
+        let lit = image.pixels().filter(|pixel| pixel.0[0] > 120).count();
         assert!(lit > 40, "text must draw, got {lit} px");
+    }
+
+    #[test]
+    fn a_short_date_fits_the_key_instead_of_being_clipped() {
+        let style = Style::default();
+        let image = render(
+            &Widget::Date {
+                text: "03/12".to_owned(),
+            },
+            95,
+            &style,
+        )
+        .expect("renders");
+        let mut left = image.width();
+        let mut right = 0;
+        for (x, _y, pixel) in image.enumerate_pixels() {
+            if pixel.0[0] > 120 {
+                left = left.min(x);
+                right = right.max(x);
+            }
+        }
+        assert!(
+            right > left + 40,
+            "five glyphs span most of the key: {left}..{right}"
+        );
+        assert!(
+            left.abs_diff(image.width() - 1 - right) <= 4,
+            "and are centred"
+        );
     }
 
     #[test]
@@ -251,21 +277,29 @@ mod tests {
     }
 
     #[test]
-    fn unknown_characters_leave_a_gap_instead_of_a_wrong_glyph() {
-        assert!(glyph('A').is_some());
-        assert!(glyph('9').is_some());
-        assert!(glyph(':').is_some());
-        assert!(glyph('\u{1F600}').is_none(), "emoji has no bitmap glyph");
-    }
-
-    #[test]
-    fn the_font_covers_every_printable_ascii_character() {
-        for code in 0x20_u32..=0x7E {
-            let character = char::from_u32(code).expect("valid char");
-            assert!(
-                glyph(character).is_some(),
-                "missing glyph for {character:?} (0x{code:02x})"
-            );
+    fn nothing_touches_the_edge_even_with_long_text() {
+        let style = Style::default();
+        for widget in [
+            Widget::Text {
+                lines: vec!["WWWWWWWWWWWW".to_owned()],
+            },
+            Widget::Clock {
+                hhmm: "23:59".to_owned(),
+                seconds: Some("59".to_owned()),
+            },
+            Widget::Date {
+                text: "31/12".to_owned(),
+            },
+        ] {
+            let image = render(&widget, 95, &style).expect("renders");
+            for (x, y, p) in image.enumerate_pixels() {
+                if x < 4 || y < 4 || x > 90 || y > 90 {
+                    assert_eq!(
+                        p.0, style.background,
+                        "ink at the edge ({x},{y}) for {widget:?}"
+                    );
+                }
+            }
         }
     }
 }

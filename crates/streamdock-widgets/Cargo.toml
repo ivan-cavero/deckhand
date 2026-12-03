@@ -8,6 +8,7 @@ description = "Generated key images: clock, date and text"
 
 [dependencies]
 image = { workspace = true }
+fontdue = "0.9"
 serde = { workspace = true }
 
 [lints]
