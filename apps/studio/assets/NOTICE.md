@@ -22,3 +22,5 @@ their responsibility.
 
 The fonts and icons are embedded unmodified in the binary (besides the recolouring above).
 The OFL requires the license text to travel with the fonts: ship `fonts/OFL-*.txt` with any release.
+
+The clock, date and text faces drawn by `streamdock-widgets` use the same Barlow SemiBold (`crates/streamdock-widgets/assets/Barlow-SemiBold.ttf`), under the same licence.

@@ -19,6 +19,7 @@ edition = "2021"
 # `image` 0.25 requires 1.88, so that is the real floor for this workspace.
 rust-version = "1.88"
 license = "MIT"
+repository = "https://github.com/ivan-cavero/deckhand"
 
 # One version per dependency, so the two crates cannot drift apart.
 [workspace.dependencies]

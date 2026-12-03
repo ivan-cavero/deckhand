@@ -21,3 +21,6 @@ research/strings/
 # these reads are overlapped, so the buffer was empty. 14 MB of traffic with
 # zero key reports; the working evidence is research/notes/ instead.
 research/capture/keypress.jsonl
+
+# Release packages built by build.ps1
+/dist/
