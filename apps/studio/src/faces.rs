@@ -174,8 +174,12 @@ fn stroke_rr(
 }
 
 fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, paint: &Paint<'_>) {
+    // Drawn as a path, not with `Pixmap::fill_rect`: that fast path has a debug assertion that
+    // trips on a fractional rectangle crossing a pixel boundary without covering a whole pixel
+    // (release builds just skip it). The picture is the same.
     if let Some(r) = Rect::from_xywh(x, y, w, h) {
-        pm.fill_rect(r, paint, Transform::identity(), None);
+        let path = PathBuilder::from_rect(r);
+        pm.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
     }
 }
 
