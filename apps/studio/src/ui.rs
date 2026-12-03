@@ -85,6 +85,10 @@ pub(crate) enum Hit {
     Search,
     Back,
     Theme,
+    Settings,
+    AutoService,
+    AutoWindow,
+    OpenConfig,
     PaletteItem(usize),
     Scrim,
     Inert,
@@ -221,6 +225,7 @@ pub(crate) enum Modal {
         typed: String,
     },
     DeleteProfile(String),
+    Settings,
 }
 
 pub struct Ui {
@@ -262,6 +267,9 @@ pub struct Ui {
     pub(crate) modal: Option<Modal>,
     pub(crate) toast: Option<String>,
     pub(crate) scroll: f32,
+    /// Start-up entries as last read from Windows (refreshed when Settings opens).
+    pub(crate) auto_service: bool,
+    pub(crate) auto_window: bool,
     pub(crate) content_h: f32,
     pub(crate) mine: Vec<PathBuf>,
     pub(crate) thumbs: HashMap<String, Option<Pixmap>>,
@@ -308,6 +316,8 @@ impl Ui {
             modal: None,
             toast: None,
             scroll: 0.0,
+            auto_service: false,
+            auto_window: false,
             content_h: 0.0,
             mine: Vec::new(),
             thumbs: HashMap::new(),
@@ -1088,6 +1098,30 @@ impl Ui {
                     query: String::new(),
                     cursor: 0,
                 })
+            }
+            Hit::Settings => {
+                self.auto_service = crate::autostart::enabled(crate::autostart::Entry::Service);
+                self.auto_window = crate::autostart::enabled(crate::autostart::Entry::Window);
+                self.modal = Some(Modal::Settings);
+            }
+            Hit::AutoService => {
+                let want = !self.auto_service;
+                match crate::autostart::set(crate::autostart::Entry::Service, want) {
+                    Ok(()) => self.auto_service = want,
+                    Err(message) => self.toast = Some(message),
+                }
+            }
+            Hit::AutoWindow => {
+                let want = !self.auto_window;
+                match crate::autostart::set(crate::autostart::Entry::Window, want) {
+                    Ok(()) => self.auto_window = want,
+                    Err(message) => self.toast = Some(message),
+                }
+            }
+            Hit::OpenConfig => {
+                let _ = std::process::Command::new("explorer")
+                    .arg(crate::assets::config_dir())
+                    .spawn();
             }
             Hit::Theme => {
                 self.dark = !self.dark;
@@ -1927,21 +1961,40 @@ mod tests {
         ui.render(&mut canvas);
     }
 
-    fn click(ui: &mut Ui, hit: Hit) -> Option<WinCmd> {
+    /// Render, scrolling the inspector down until the control is visible; true if it ever is.
+    fn reveal(ui: &mut Ui, hit: Hit) -> bool {
+        ui.scroll = 0.0;
+        for _ in 0..30 {
+            render(ui);
+            if ui.hits.iter().any(|(_, h)| *h == hit) {
+                return true;
+            }
+            let before = ui.scroll;
+            ui.scroll += 150.0;
+            render(ui);
+            ui.scroll = ui.scroll.min((ui.content_h - 200.0).max(0.0));
+            if (ui.scroll - before).abs() < f32::EPSILON {
+                break;
+            }
+        }
         render(ui);
+        ui.hits.iter().any(|(_, h)| *h == hit)
+    }
+
+    fn click(ui: &mut Ui, hit: Hit) -> Option<WinCmd> {
+        assert!(reveal(ui, hit), "{hit:?} is not on screen");
         let (r, _) = ui
             .hits
             .iter()
             .find(|(_, h)| *h == hit)
             .copied()
-            .unwrap_or_else(|| panic!("{hit:?} is not on screen"));
+            .expect("revealed");
         ui.mouse_move(r.x + r.w / 2.0, r.y + r.h / 2.0);
         ui.press()
     }
 
     fn on_screen(ui: &mut Ui, hit: Hit) -> bool {
-        render(ui);
-        ui.hits.iter().any(|(_, h)| *h == hit)
+        reveal(ui, hit)
     }
 
     fn sent(ui: &mut Ui) -> Vec<Request> {
@@ -2205,6 +2258,8 @@ mod tests {
         });
         render(&mut ui);
         ui.palette = None;
+        ui.modal = Some(Modal::Settings);
+        render(&mut ui);
         ui.modal = Some(Modal::BootLogo {
             path: None,
             typed: String::new(),
@@ -2215,5 +2270,27 @@ mod tests {
             before,
             "an icon name is not in the embedded set"
         );
+    }
+
+    #[test]
+    #[ignore = "writes pictures for a person to look at"]
+    fn snapshots_for_review() {
+        let dir = std::env::var("STUDIO_SNAP_DIR").expect("STUDIO_SNAP_DIR");
+        let mut fonts = Fonts::load().expect("fonts");
+        let mut ui = demo("WARDOGS");
+        ui.scroll = 260.0;
+        let mut canvas = Canvas::new(1360, 860, 1.0, &mut fonts).expect("canvas");
+        ui.render(&mut canvas);
+        canvas
+            .pm
+            .save_png(std::path::Path::new(&dir).join("scrolled.png"))
+            .expect("png");
+        ui.scroll = 0.0;
+        ui.modal = Some(Modal::Settings);
+        ui.render(&mut canvas);
+        canvas
+            .pm
+            .save_png(std::path::Path::new(&dir).join("settings.png"))
+            .expect("png");
     }
 }

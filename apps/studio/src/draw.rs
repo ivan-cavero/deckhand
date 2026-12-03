@@ -168,6 +168,8 @@ impl Ui {
             }
             View::Library => self.library(c, &t),
         }
+        // Scrolled content can slide up past its panel: draw the bar again so it stays on top.
+        self.top_bar(c, &t);
         if self.sheet.is_some() {
             self.new_profile_sheet(c, &t);
         }
@@ -431,6 +433,37 @@ impl Ui {
             2.0,
         );
         self.hits.push((Rect::new(x, 9.0, 34.0, 30.0), Hit::Theme));
+
+        x -= 8.0 + 34.0;
+        let hov = self.hover == Some(Hit::Settings);
+        let on = matches!(self.modal, Some(Modal::Settings));
+        c.fill(
+            x,
+            9.0,
+            34.0,
+            30.0,
+            6.0,
+            rgb(if on {
+                t.ink
+            } else if hov {
+                t.raised
+            } else {
+                t.paper
+            }),
+        );
+        if !on {
+            c.stroke(x, 9.0, 34.0, 30.0, 6.0, 1.0, rgb(t.line));
+        }
+        c.icon(
+            "settings",
+            x + 17.0,
+            24.0,
+            16.0,
+            rgb(if on { t.paper } else { t.ink }),
+            2.0,
+        );
+        self.hits
+            .push((Rect::new(x, 9.0, 34.0, 30.0), Hit::Settings));
 
         for (label, icon, hit, on) in [
             ("Diagnostics", "cpu", Hit::Diagnostics, self.drawer),
@@ -994,6 +1027,7 @@ impl Ui {
         let top = y + head;
         let mut cy = top - self.scroll;
         let slot = self.slot().cloned();
+        let first_hit = self.hits.len();
 
         cy = self.face_section(c, t, px, inner, cy, slot.as_ref());
         if slot.is_some() {
@@ -1002,6 +1036,15 @@ impl Ui {
         }
         cy = self.profile_section(c, t, px, inner, cy);
         self.content_h = cy + self.scroll - top + 40.0;
+        // Only what is visible between the header and the footer can be clicked.
+        let (lo, hi) = (top, y + h - 38.0);
+        let visible: Vec<_> = self
+            .hits
+            .split_off(first_hit)
+            .into_iter()
+            .filter(|(r, _)| r.y + r.h > lo && r.y < hi)
+            .collect();
+        self.hits.extend(visible);
 
         // Header and footer are drawn last so scrolled content slides under them.
         c.fill(x + 1.0, y, w - 1.0, head, 0.0, rgb(t.panel));
@@ -2890,6 +2933,77 @@ impl Ui {
                     false,
                 );
                 self.modal = Some(Modal::BootLogo { path, typed });
+            }
+            Some(Modal::Settings) => {
+                c.text(BOLD, "Settings", bx + 28.0, by + 50.0, 20.0, rgb(t.ink));
+                let rows = [
+                    (
+                        "Start the deck service when I sign in",
+                        "Your profiles are on the deck as soon as the PC is on.",
+                        self.auto_service,
+                        Hit::AutoService,
+                    ),
+                    (
+                        "Open this window when I sign in",
+                        "Also shows the editor at start-up.",
+                        self.auto_window,
+                        Hit::AutoWindow,
+                    ),
+                ];
+                for (i, (title, sub, on, hit)) in rows.into_iter().enumerate() {
+                    let ry = by + 76.0 + i as f32 * 66.0;
+                    let hov = self.hover == Some(hit);
+                    if hov {
+                        c.fill(bx + 16.0, ry, bw - 32.0, 58.0, 8.0, rgb(t.paper));
+                    }
+                    c.text(MED, title, bx + 28.0, ry + 25.0, 14.0, rgb(t.ink));
+                    c.text(UI, sub, bx + 28.0, ry + 45.0, 12.0, rgb(t.ink3));
+                    let sx = bx + bw - 28.0 - 44.0;
+                    c.fill(
+                        sx,
+                        ry + 17.0,
+                        44.0,
+                        24.0,
+                        12.0,
+                        rgb(if on { t.red } else { t.line }),
+                    );
+                    let kx = if on { sx + 22.0 } else { sx + 2.0 };
+                    c.fill(kx, ry + 19.0, 20.0, 20.0, 10.0, rgb(0xFFFFFF));
+                    self.hits
+                        .push((Rect::new(bx + 16.0, ry, bw - 32.0, 58.0), hit));
+                }
+                c.text(
+                    UI,
+                    "Your profiles are saved in",
+                    bx + 28.0,
+                    by + 226.0,
+                    12.0,
+                    rgb(t.ink3),
+                );
+                let dir = crate::assets::config_dir().display().to_string();
+                let shown = c.fit(MONO, &dir, 11.5, bw - 56.0);
+                c.text(MONO, &shown, bx + 28.0, by + 245.0, 11.5, rgb(t.blue));
+                self.button(
+                    c,
+                    t,
+                    bx + 28.0,
+                    by + 282.0,
+                    "Open folder",
+                    Some("folder-open"),
+                    Hit::OpenConfig,
+                    false,
+                );
+                self.button(
+                    c,
+                    t,
+                    bx + bw - 28.0 - 90.0,
+                    by + 282.0,
+                    "Close",
+                    None,
+                    Hit::ModalCancel,
+                    true,
+                );
+                self.modal = Some(Modal::Settings);
             }
             Some(Modal::DeleteProfile(name)) => {
                 c.text(

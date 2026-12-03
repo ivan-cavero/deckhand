@@ -5,9 +5,11 @@
 //! (add `--demo` to fill it with the built-in presets), which is how the design is checked.
 //!
 //! The window has no system frame: the title bar, its buttons and the resize border are ours.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appicon;
 mod assets;
+mod autostart;
 mod brief;
 mod draw;
 mod examples;

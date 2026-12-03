@@ -1,4 +1,5 @@
 //! `sdd`: the Stream Dock daemon.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::ErrorKind;
 use std::process::ExitCode;
