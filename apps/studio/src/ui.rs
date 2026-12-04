@@ -53,6 +53,7 @@ pub enum PickFor {
     MyImages,
     AiAnswer,
     Launch,
+    WowFolder,
 }
 
 /// Work for the window shell, which owns the threads, the clipboard and the files.
@@ -135,6 +136,12 @@ pub(crate) enum Hit {
     ModalConfirm,
     ModalCancel,
     DeleteProfile,
+    WowInstall,
+    WowSync,
+    WowIcons,
+    WowPickFolder,
+    WowPanel,
+    WowToggle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -227,6 +234,12 @@ pub(crate) enum Modal {
     },
     DeleteProfile(String),
     Settings,
+    /// The WoW Bridge: what the game has saved, and what can be done with it.
+    Wow {
+        status: crate::wow_sync::Status,
+        error: Option<String>,
+        busy: bool,
+    },
 }
 
 pub struct Ui {
@@ -275,6 +288,11 @@ pub struct Ui {
     pub(crate) close_to_tray: bool,
     /// First-run set-up was done; kept so saving settings does not forget it.
     pub(crate) setup_done: bool,
+    /// The WoW bridge: whether the player asked Studio to watch the game, and the last look.
+    pub(crate) wow_on: bool,
+    pub(crate) wow_status: Option<crate::wow_sync::Status>,
+    /// The profile name the integration writes (kept so a renamed one is not overwritten).
+    pub(crate) wow_profile: String,
     pub(crate) content_h: f32,
     pub(crate) mine: Vec<PathBuf>,
     pub(crate) thumbs: HashMap<String, Option<Pixmap>>,
@@ -325,6 +343,9 @@ impl Ui {
             auto_window: false,
             close_to_tray: settings.close_to_tray,
             setup_done: settings.setup_done,
+            wow_on: settings.wow_bridge,
+            wow_status: None,
+            wow_profile: String::new(),
             content_h: 0.0,
             mine: Vec::new(),
             thumbs: HashMap::new(),
@@ -407,12 +428,56 @@ impl Ui {
             pack: self.pack,
             close_to_tray: self.close_to_tray,
             setup_done: self.setup_done,
+            wow_bridge: self.wow_on,
         }
     }
 
     fn save_settings(&mut self) {
         let settings = self.settings();
         self.cmds.push(Cmd::Save(settings));
+    }
+
+    // ---- the WoW bridge ----
+
+    /// Look at the game now and keep what was found for Settings to show.
+    pub(crate) fn look_at_wow(&mut self) {
+        self.wow_status = Some(crate::wow_sync::status());
+    }
+
+    /// The profile the integration would write, without touching anything.
+    pub(crate) fn wow_preview(&self) -> Option<Profile> {
+        crate::wow_sync::preview(&self.wow_name())
+    }
+
+    fn wow_name(&self) -> String {
+        if self.wow_profile.is_empty() {
+            crate::wow_sync::PROFILE.to_owned()
+        } else {
+            self.wow_profile.clone()
+        }
+    }
+
+    /// Build the profile from the addon and send it, choosing a free name if the last one is taken
+    /// by a profile that is no longer the integration's.
+    pub(crate) fn sync_wow(&mut self) {
+        let wanted = self.wow_name();
+        let name = if self.config.profiles.contains_key(&wanted) {
+            wanted
+        } else {
+            unique_name(&self.config, &wanted, crate::wow_sync::PROFILE)
+        };
+        match crate::wow_sync::build(&name) {
+            Some(profile) => {
+                self.wow_profile.clone_from(&profile.name);
+                let keys = profile.keys.len();
+                self.commit(profile);
+                self.say(format!(
+                    "WoW bridge: {keys} key(s) from the game. Press them on the deck."
+                ));
+            }
+            None => self.say("The addon has not saved anything yet. Use it in game, then /reload."),
+        }
+        self.look_at_wow();
     }
 
     pub fn take_cmds(&mut self) -> Vec<Cmd> {
@@ -425,6 +490,19 @@ impl Ui {
 
     pub(crate) fn say(&mut self, text: impl Into<String>) {
         self.toast = Some(text.into());
+    }
+
+    /// Show a failure in the WoW panel where the action was, so it is not lost as a toast.
+    pub(crate) fn set_wow_error(&mut self, message: String) {
+        let status = self
+            .wow_status
+            .clone()
+            .unwrap_or_else(crate::wow_sync::status);
+        self.modal = Some(Modal::Wow {
+            status,
+            error: Some(message),
+            busy: false,
+        });
     }
 
     // ---- reading the model ----
@@ -717,6 +795,13 @@ impl Ui {
                     typed: String::new(),
                 })
             }
+            PickFor::WowFolder => match crate::wow_sync::use_folder(&file) {
+                Ok(()) => {
+                    self.look_at_wow();
+                    self.say("WoW Forever found. Install the addon, then /reload in game.");
+                }
+                Err(message) => self.set_wow_error(message),
+            },
             PickFor::AiAnswer => match std::fs::read_to_string(&file) {
                 Ok(text) => self.import_answer(&text),
                 Err(e) => self.say(format!("Cannot read that file: {e}")),
@@ -1111,7 +1196,27 @@ impl Ui {
             Hit::Settings => {
                 self.auto_service = crate::autostart::enabled(crate::autostart::Entry::Service);
                 self.auto_window = crate::autostart::enabled(crate::autostart::Entry::Window);
+                self.look_at_wow();
                 self.modal = Some(Modal::Settings);
+            }
+            Hit::WowPanel => {
+                self.look_at_wow();
+                let status = self
+                    .wow_status
+                    .clone()
+                    .unwrap_or_else(crate::wow_sync::status);
+                self.modal = Some(Modal::Wow {
+                    status,
+                    error: None,
+                    busy: false,
+                });
+            }
+            Hit::WowToggle => {
+                self.wow_on = !self.wow_on;
+                self.save_settings();
+                if self.wow_on {
+                    self.say("WoW bridge on. The addon's file is read when you press Sync; its icons are downloaded from the CDN.");
+                }
             }
             Hit::AutoService => {
                 let want = !self.auto_service;
@@ -1130,6 +1235,53 @@ impl Ui {
             Hit::CloseBehaviour => {
                 self.close_to_tray = !self.close_to_tray;
                 self.save_settings();
+            }
+            Hit::WowPickFolder => {
+                self.cmds.push(Cmd::Pick(PickFor::WowFolder));
+            }
+            Hit::WowInstall => match crate::wow_sync::install_addon() {
+                Ok(message) => {
+                    self.look_at_wow();
+                    self.modal = Some(Modal::Wow {
+                        status: self
+                            .wow_status
+                            .clone()
+                            .unwrap_or_else(crate::wow_sync::status),
+                        error: None,
+                        busy: false,
+                    });
+                    self.say(message);
+                }
+                Err(message) => self.set_wow_error(message),
+            },
+            Hit::WowSync => {
+                self.sync_wow();
+                if let Some(status) = self.wow_status.clone() {
+                    self.modal = Some(Modal::Wow {
+                        status,
+                        error: None,
+                        busy: false,
+                    });
+                }
+            }
+            Hit::WowIcons => {
+                self.say("Fetching the game icons from the CDN, one download per icon...");
+                let (fetched, failure) = crate::wow_sync::fetch_icons();
+                match failure {
+                    Some(message) => {
+                        self.set_wow_error(format!("Some icons could not be downloaded: {message}"))
+                    }
+                    None => {
+                        self.say(format!("{fetched} icon(s) downloaded. Sync to use them."));
+                        if let Some(status) = self.wow_status.clone() {
+                            self.modal = Some(Modal::Wow {
+                                status,
+                                error: None,
+                                busy: false,
+                            });
+                        }
+                    }
+                }
             }
             Hit::OpenConfig => {
                 let _ = std::process::Command::new("explorer")
@@ -1918,6 +2070,30 @@ pub(crate) fn unique_name(config: &Config, wanted: &str, fallback: &str) -> Stri
 }
 
 /// Helper kept for the drawing code: the modifiers of an action as text.
+/// A server timestamp as a short date, or "never" when it was not recorded.
+pub(crate) fn when(stamp: u64) -> String {
+    if stamp == 0 {
+        return "never".to_owned();
+    }
+    let days = stamp / 86_400;
+    let (year, month, day) = civil_from_days(days as i64);
+    format!("{day:02}/{month:02}/{year}")
+}
+
+/// Days since 1970-01-01 to a Gregorian date, without pulling in a date library.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
 pub(crate) fn mods_label(modifiers: &[Modifier]) -> String {
     modifiers
         .iter()
@@ -2135,6 +2311,93 @@ mod tests {
             saved.last().is_some_and(|s| s.dark),
             "dark mode was asked to be saved"
         );
+    }
+
+    #[test]
+    fn the_wow_panel_lists_what_the_addon_saved_and_syncs_it() {
+        let dir = std::env::temp_dir().join(format!("deckhand-wow-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("_forever_");
+        std::fs::create_dir_all(root.join("Interface").join("AddOns").join("DeckhandBridge"))
+            .expect("addon dir");
+        std::fs::write(root.join("Wow.exe"), b"x").expect("exe");
+        std::fs::write(
+            root.join("Interface")
+                .join("AddOns")
+                .join("DeckhandBridge")
+                .join("DeckhandBridge.toc"),
+            b"## Interface: 16001",
+        )
+        .expect("toc");
+        let account = root.join("WTF").join("Account").join("A#1");
+        std::fs::create_dir_all(account.join("SavedVariables")).expect("saved dir");
+        std::fs::write(
+            account.join("SavedVariables").join("DeckhandBridge.lua"),
+            r#"DeckhandBridgeDB = { ["interface"] = 16001, ["mod"] = 1, ["updated"] = 1765000000,
+                ["slots"] = {
+                    ["slot1"] = { ["kind"] = "spell", ["id"] = 133, ["name"] = "Fireball", ["icon"] = 135812 },
+                    ["slot4"] = { ["kind"] = "item", ["id"] = 13446, ["name"] = "Major Healing Potion", ["icon"] = 134831, ["itemID"] = 13446 },
+                } }"#,
+        )
+        .expect("saved file");
+        let _guard = crate::WOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("STREAMDOCK_WOW_DIR", &root);
+
+        let mut ui = demo("Desktop");
+        ui.wow_on = true;
+        ui.look_at_wow();
+        let status = ui.wow_status.clone().expect("status");
+        assert_eq!(status.filled, 2, "the panel counts what the addon saved");
+
+        ui.activate(Hit::WowPanel);
+        assert!(
+            matches!(ui.modal, Some(Modal::Wow { .. })),
+            "the panel opens"
+        );
+        ui.activate(Hit::WowSync);
+        let name = ui.wow_profile.clone();
+        assert!(!name.is_empty(), "the integration named its profile");
+        let profile = ui
+            .config
+            .profiles
+            .get(&name)
+            .expect("profile in the editor");
+        assert_eq!(profile.keys.len(), 2);
+        assert_eq!(profile.policy, Some(Policy::OneInputPerPress));
+        assert!(
+            profile.slot(0).is_some_and(|slot| !slot.image.is_empty()),
+            "the first face was drawn"
+        );
+        // The env var stays set for the rest of the process; the other tests do not read it.
+        std::env::remove_var("STREAMDOCK_WOW_DIR");
+        let requests = sent(&mut ui);
+        assert!(
+            requests
+                .iter()
+                .any(|request| matches!(request, Request::PutProfile { profile, .. } if profile.name == name)),
+            "the profile went to the daemon"
+        );
+    }
+
+    #[test]
+    fn the_switch_is_saved_with_the_rest_of_the_settings() {
+        let mut ui = demo("Desktop");
+        assert!(!ui.wow_on);
+        ui.activate(Hit::WowToggle);
+        let saved: Vec<UiSettings> = ui
+            .take_cmds()
+            .into_iter()
+            .filter_map(|cmd| {
+                if let Cmd::Save(settings) = cmd {
+                    Some(settings)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(saved.last().is_some_and(|settings| settings.wow_bridge));
     }
 
     #[test]

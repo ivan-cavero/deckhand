@@ -14,7 +14,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 # `image` 0.25 requires 1.88, so that is the real floor for this workspace.
 rust-version = "1.88"
@@ -25,6 +25,10 @@ repository = "https://github.com/ivan-cavero/deckhand"
 [workspace.dependencies]
 hidapi = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# Icon download for the WoW bridge. rustls, so nothing extra to install on Windows.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# The embedded icon-name table is gzipped.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 # Only `cargo bench` needs criterion; the default features pull in plotting

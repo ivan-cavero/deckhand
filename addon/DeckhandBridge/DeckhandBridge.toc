@@ -1,0 +1,14 @@
+## Interface: 16001
+## Title: Deckhand Bridge
+## Notes: Drag spells, items and macros from your action bars onto the deck. Saves them for Deckhand Studio.
+## Author: Ivan Cavero
+## Version: 0.2.0
+## SavedVariables: DeckhandBridgeDB
+## AddonCompartmentFunc: DeckhandBridge_OnCompartmentClick
+## X-Website: https://github.com/ivan-cavero/deckhand
+
+Core.lua
+Bindings.lua
+UI.lua
+Slash.lua
+Compat.lua

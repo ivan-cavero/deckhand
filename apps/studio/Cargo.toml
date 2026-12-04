@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 streamdock-actions = { path = "../../crates/streamdock-actions", default-features = false }
 serde_json = "1"
+ureq.workspace = true
+flate2.workspace = true
 arboard = "3"
 rfd = "0.17"
 image = { workspace = true, features = ["png", "gif"] }
@@ -28,6 +30,11 @@ fontdue = "0.9"
 # SVG only: no text engine, no raster-image decoding, so the binary stays small.
 resvg = { version = "0.50", default-features = false }
 tray-icon = "0.24.2"
+
+[dev-dependencies]
+# The addon's Lua tests run the real files against a stand-in client. Lua is built
+# from source for the test binary only, so nothing extra ships.
+mlua = { version = "0.10", features = ["lua54", "vendored"] }
 
 [build-dependencies]
 embed-resource = "3"

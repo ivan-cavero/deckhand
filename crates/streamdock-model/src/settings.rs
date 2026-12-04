@@ -25,6 +25,8 @@ pub struct UiSettings {
     pub close_to_tray: bool,
     /// First-run set-up (start-up at sign-in) has been offered once.
     pub setup_done: bool,
+    /// Watch the World of Warcraft Forever `DeckhandBridge` addon and download its icons.
+    pub wow_bridge: bool,
 }
 
 impl Default for UiSettings {
@@ -37,6 +39,7 @@ impl Default for UiSettings {
             pack: 0,
             close_to_tray: true,
             setup_done: false,
+            wow_bridge: false,
         }
     }
 }
@@ -85,6 +88,7 @@ mod tests {
             pack: 2,
             close_to_tray: false,
             setup_done: true,
+            wow_bridge: true,
         };
         save(&dir, &wanted).expect("save");
         assert_eq!(load(&dir), wanted);

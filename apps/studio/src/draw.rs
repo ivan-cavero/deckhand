@@ -414,6 +414,23 @@ impl Ui {
         self.hits.push((Rect::new(x, 9.0, sw, 30.0), Hit::Search));
 
         x -= 8.0 + 34.0;
+        if self.wow_on {
+            x -= 8.0 + 62.0;
+            let hov = self.hover == Some(Hit::WowPanel);
+            c.fill(
+                x,
+                9.0,
+                62.0,
+                30.0,
+                6.0,
+                rgb(if hov { t.raised } else { t.paper }),
+            );
+            c.stroke(x, 9.0, 62.0, 30.0, 6.0, 1.0, rgb(t.line));
+            c.icon("game/spell-book", x + 15.0, 24.0, 15.0, rgb(t.ink), 2.0);
+            c.text(MED, "WoW", x + 28.0, 29.0, 13.0, rgb(t.ink));
+            self.hits
+                .push((Rect::new(x, 9.0, 62.0, 30.0), Hit::WowPanel));
+        }
         let hov = self.hover == Some(Hit::Theme);
         c.fill(
             x,
@@ -2830,10 +2847,10 @@ impl Ui {
         let (w, h) = (self.w, self.h);
         c.fill(0.0, 0.0, w, h, 0.0, rgba(0x000000, 0.5));
         self.hits.push((Rect::new(0.0, 0.0, w, h), Hit::Inert));
-        let tall = if matches!(self.modal, Some(Modal::Settings)) {
-            420.0
-        } else {
-            340.0
+        let tall = match self.modal {
+            Some(Modal::Settings) => 486.0,
+            Some(Modal::Wow { .. }) => 420.0,
+            _ => 340.0,
         };
         let (bw, bh) = (520.0_f32.min(w - 48.0), tall);
         let (bx, by) = ((w - bw) / 2.0, (h - bh) / 2.0);
@@ -2961,7 +2978,32 @@ impl Ui {
                         Hit::CloseBehaviour,
                     ),
                 ];
-                for (i, (title, sub, on, hit)) in rows.into_iter().enumerate() {
+                let wow_sub = match &self.wow_status {
+                    Some(status) if status.filled > 0 => format!(
+                        "{} slot(s) in the game, saved {}. Open.",
+                        status.filled,
+                        crate::ui::when(status.updated)
+                    ),
+                    Some(status) => match status.available {
+                        crate::wow_sync::Available::NoGame => {
+                            "WoW Forever not found. Open to pick the folder.".to_owned()
+                        }
+                        crate::wow_sync::Available::NoData => {
+                            "Addon installed; waiting for the game to save. Open.".to_owned()
+                        }
+                        crate::wow_sync::Available::Ready => {
+                            "Nothing in the addon yet. Open.".to_owned()
+                        }
+                    },
+                    None => "Drag spells from the game onto the deck. Open.".to_owned(),
+                };
+                let wow_row = (
+                    "WoW Forever bridge",
+                    wow_sub.as_str(),
+                    self.wow_on,
+                    Hit::WowToggle,
+                );
+                for (i, (title, sub, on, hit)) in rows.into_iter().chain([wow_row]).enumerate() {
                     let ry = by + 76.0 + i as f32 * 66.0;
                     let hov = self.hover == Some(hit);
                     if hov {
@@ -2987,18 +3029,18 @@ impl Ui {
                     UI,
                     "Your profiles are saved in",
                     bx + 28.0,
-                    by + 290.0,
+                    by + 356.0,
                     12.0,
                     rgb(t.ink3),
                 );
                 let dir = crate::assets::config_dir().display().to_string();
                 let shown = c.fit(MONO, &dir, 11.5, bw - 56.0);
-                c.text(MONO, &shown, bx + 28.0, by + 309.0, 11.5, rgb(t.blue));
+                c.text(MONO, &shown, bx + 28.0, by + 375.0, 11.5, rgb(t.blue));
                 self.button(
                     c,
                     t,
                     bx + 28.0,
-                    by + 362.0,
+                    by + 428.0,
                     "Open folder",
                     Some("folder-open"),
                     Hit::OpenConfig,
@@ -3008,13 +3050,152 @@ impl Ui {
                     c,
                     t,
                     bx + bw - 28.0 - 90.0,
-                    by + 362.0,
+                    by + 428.0,
                     "Close",
                     None,
                     Hit::ModalCancel,
                     true,
                 );
                 self.modal = Some(Modal::Settings);
+            }
+
+            Some(Modal::Wow {
+                status,
+                error,
+                busy,
+            }) => {
+                c.icon(
+                    "game/spell-book",
+                    bx + 42.0,
+                    by + 54.0,
+                    18.0,
+                    rgb(t.red),
+                    2.0,
+                );
+                c.text(
+                    BOLD,
+                    "WoW Forever bridge",
+                    bx + 58.0,
+                    by + 54.0,
+                    20.0,
+                    rgb(t.ink),
+                );
+                let (line1, line2) = match status.available {
+                    crate::wow_sync::Available::NoGame => (
+                        "WoW Forever was not found.",
+                        "Pick the game folder, then install the addon.",
+                    ),
+                    crate::wow_sync::Available::NoData => (
+                        "The addon is installed but has not saved yet.",
+                        "Use it in game (drag a spell onto a slot), then /reload.",
+                    ),
+                    crate::wow_sync::Available::Ready if status.filled == 0 => (
+                        "The addon has saved an empty bridge.",
+                        "Drag spells, items or macros onto its slots, then /reload.",
+                    ),
+                    crate::wow_sync::Available::Ready => ("The addon has saved its slots.", ""),
+                };
+                c.text(UI, line1, bx + 28.0, by + 86.0, 13.0, rgb(t.ink2));
+                if line2.is_empty() {
+                    let line = format!(
+                        "{} slot(s) in the game, last saved {}.",
+                        status.filled,
+                        crate::ui::when(status.updated)
+                    );
+                    c.text(UI, &line, bx + 28.0, by + 106.0, 13.0, rgb(t.ink2));
+                } else {
+                    c.text(UI, line2, bx + 28.0, by + 106.0, 13.0, rgb(t.ink2));
+                }
+                let account = status
+                    .account
+                    .clone()
+                    .unwrap_or_else(|| "(no account folder yet)".to_owned());
+                let shown = c.fit(MONO, &account, 11.0, bw - 56.0);
+                c.text(MONO, &shown, bx + 28.0, by + 150.0, 11.0, rgb(t.ink3));
+                if let Some(message) = &error {
+                    let wrapped = wrap(c, message, 12.5, bw - 56.0);
+                    for (i, l) in wrapped.iter().take(3).enumerate() {
+                        c.text(
+                            UI,
+                            l,
+                            bx + 28.0,
+                            by + 176.0 + i as f32 * 17.0,
+                            12.5,
+                            rgb(t.red),
+                        );
+                    }
+                }
+                let keys = match self.wow_preview() {
+                    Some(profile) => profile.keys.len(),
+                    None => 0,
+                };
+                c.text(
+                    UI,
+                    &format!("The game writes its file only on /reload or logout; {keys} key(s) ready to import."),
+                    bx + 28.0,
+                    by + 236.0,
+                    12.0,
+                    rgb(t.ink3),
+                );
+                let y = by + 264.0;
+                self.button(
+                    c,
+                    t,
+                    bx + 28.0,
+                    y,
+                    "Sync to deck",
+                    Some("download"),
+                    Hit::WowSync,
+                    true,
+                );
+                self.button(
+                    c,
+                    t,
+                    bx + 172.0,
+                    y,
+                    "Get icons",
+                    Some("image"),
+                    Hit::WowIcons,
+                    false,
+                );
+                self.button(
+                    c,
+                    t,
+                    bx + 296.0,
+                    y,
+                    "Install addon",
+                    Some("upload"),
+                    Hit::WowInstall,
+                    false,
+                );
+                if busy {
+                    c.text(UI, "Working...", bx + 28.0, y + 52.0, 12.0, rgb(t.ink3));
+                }
+                self.button(
+                    c,
+                    t,
+                    bx + 28.0,
+                    by + 360.0,
+                    "Pick the game folder",
+                    Some("folder-open"),
+                    Hit::WowPickFolder,
+                    false,
+                );
+                self.button(
+                    c,
+                    t,
+                    bx + bw - 28.0 - 90.0,
+                    by + 360.0,
+                    "Close",
+                    None,
+                    Hit::ModalCancel,
+                    !matches!(self.modal, Some(Modal::Wow { .. })),
+                );
+                self.modal = Some(Modal::Wow {
+                    status,
+                    error,
+                    busy,
+                });
             }
             Some(Modal::DeleteProfile(name)) => {
                 c.text(

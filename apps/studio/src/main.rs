@@ -21,6 +21,14 @@ mod net;
 mod presets;
 mod single;
 mod ui;
+mod wow;
+
+/// The WoW tests point the app at a scratch client through an environment variable, which is
+/// process-wide: they take this lock so they never overlap.
+#[cfg(test)]
+pub(crate) static WOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod wow_icons;
+mod wow_sync;
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -371,6 +379,9 @@ fn pick(purpose: PickFor, proxy: EventLoopProxy<UserEvent>) {
             ),
             PickFor::AiAnswer => dialog.add_filter("Profile", &["json", "txt", "md"]),
             PickFor::Launch => dialog,
+            PickFor::WowFolder => {
+                dialog.set_title("Pick the WoW Forever folder (the one with Wow.exe)")
+            }
         };
         let files = if purpose == PickFor::MyImages {
             dialog.pick_files().unwrap_or_default()
@@ -568,6 +579,7 @@ struct Options {
     demo: bool,
     install: Option<String>,
     background: bool,
+    wow: Option<String>,
 }
 
 fn parse() -> Options {
@@ -589,6 +601,7 @@ fn parse() -> Options {
         demo: false,
         install: None,
         background: false,
+        wow: None,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -621,6 +634,7 @@ fn parse() -> Options {
                     "--maximized" => o.maximized = true,
                     "--demo" => o.demo = true,
                     "--background" => o.background = true,
+                    "--wow" => o.wow = Some(next),
                     _ => {}
                 }
             }
@@ -658,6 +672,34 @@ fn main() {
             o.maximized,
             o.time,
         );
+        if let Some(mode) = &o.wow {
+            ui.wow_on = true;
+            let filled = if mode == "ready" { 6 } else { 0 };
+            let available = match mode.as_str() {
+                "game" => crate::wow_sync::Available::NoGame,
+                "nodata" => crate::wow_sync::Available::NoData,
+                _ => crate::wow_sync::Available::Ready,
+            };
+            ui.wow_status = Some(crate::wow_sync::Status {
+                available,
+                root: Some("C:\\World of Warcraft\\_forever_".to_owned()),
+                account: Some("WTF\\Account\\<account>".to_owned()),
+                filled,
+                updated: 1_765_000_000,
+            });
+            ui.modal = Some(ui::Modal::Wow {
+                status: ui
+                    .wow_status
+                    .clone()
+                    .unwrap_or_else(crate::wow_sync::status),
+                error: if mode == "error" {
+                    Some("A profile named \"WoW Forever\" already exists and is not the integration's.".to_owned())
+                } else {
+                    None
+                },
+                busy: false,
+            });
+        }
         let Some(mut canvas) = Canvas::new(o.size.0, o.size.1, o.scale, &mut fonts) else {
             return;
         };

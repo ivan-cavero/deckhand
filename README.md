@@ -20,6 +20,9 @@ A native, no-webview control app for the **Mirabox / HotSpot Stream Dock 293SV3*
 * **Profiles that follow the program in front.** Name an `.exe` and the deck switches to that profile.
 * **Game-aware.** Profiles marked as games send exactly one input per press: no waits, chains or recording.
 * **Presets** to start from: Streaming, WoW Raid, WARDOGS, Discord, Dev, Desktop, Showcase.
+* **WoW Forever bridge.** Drag spells, items and macros onto an in-game panel; Studio reads
+  the addon's saved file and builds the profile with the game's icons. No screen reading.
+  See [docs/wow.md](docs/wow.md).
 * **AI brief.** Copy a prompt, let an assistant write a profile, paste the JSON back; it is validated key by key.
 * **Starts with Windows** (service, and optionally the tray icon). The first run turns the service on.
 
@@ -69,6 +72,7 @@ crates/
   streamdock-widgets/  clock, date and text faces
   streamdock-probe/    a CLI that exercises every driver command
 apps/studio/           the window (winit + softbuffer + tiny-skia, CPU rendered)
+addon/DeckhandBridge/  the in-game addon the WoW bridge reads, and its Lua tests
 docs/                  architecture, wire protocol, firmware notes, design, driver measurements
 research/              curated HID captures and ecosystem notes
 ```
@@ -76,6 +80,7 @@ research/              curated HID captures and ecosystem notes
 * [docs/architecture.md](docs/architecture.md): processes, IPC, measurements, open gaps
 * [docs/protocol.md](docs/protocol.md): the wire format, with what is and is not verified
 * [docs/driver.md](docs/driver.md): using the driver as a library, the probe CLI, benchmarks
+* [docs/wow.md](docs/wow.md): the WoW Forever bridge, its keys and what is verified
 
 ## Credits and licence
 
